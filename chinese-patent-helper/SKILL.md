@@ -1,6 +1,6 @@
 ---
 name: chinese-patent-helper
-description: Prepare and verify CNIPA filing materials from Chinese invention disclosures. Use when preparing a first domestic invention patent application from a Markdown or DOCX 专利交底书, or when converting its application DOCX to XML and verifying the draft.
+description: Prepare and verify CNIPA filing materials for a first domestic invention patent application. Use with a Chinese Markdown or DOCX 专利交底书, or an approved filing draft that needs a five-book DOCX, XML ZIP or draft verification.
 ---
 
 # 中国发明专利申请材料助手
@@ -17,7 +17,7 @@ description: Prepare and verify CNIPA filing materials from Chinese invention di
 
 - 主输入为一份可读取的中文 Markdown 或 DOCX 交底书路径，或同格式的等价技术材料路径。
 - 按用户指定读取补充材料、附图和已确认的申请信息。Markdown 内的相对文件引用从该文档所在目录解析，DOCX 同时读取内嵌和明确引用的附件。网络引用需要用户提供本地副本或授权访问。
-- 用户可给出输出位置、既有审定稿、电子申请 XML ZIP 和预览结果。接续处理时先确认这些产物对应的源文件和版本。
+- 用户可给出输出位置、既有的结构化 Markdown 审定稿或五书 DOCX、电子申请 XML ZIP 和预览结果。接续处理时先确认这些产物对应的源文件和版本。
 - 在用户指定位置新建任务目录。未指定位置时，在主交底书同级新建 `申请材料` 目录。遇到同名目录时使用有序号的新目录。用户指定的接续目录中保留既有结果，用另一个版本目录保存需要重做的产物。
 
 | 文件 | 交付条件和内容 |
@@ -68,11 +68,11 @@ description: Prepare and verify CNIPA filing materials from Chinese invention di
 - 从说明书归纳发明名称、所属技术领域、要解决的技术问题、技术方案要点和主要用途。摘要正文含标点不超过 300 字，使用客观技术表述，并将分册名称留在模板页眉。
 - 保留源附图所表达的技术关系。核对图号连续、正文和图件互相对应、同一标记表示同一部件。请求书中指定一幅现有说明书附图作为摘要附图。
 
-**DOCX 组装**
+**确定转换输入**
 
-1. 复制[官方五书模板](assets/WORD转XML编辑器五书模板文件.docx)，在对应节页眉下装入各分册内容。完整无图稿由权利要求书、说明书和摘要三节组成，有图稿增加说明书附图节。摘要附图只通过请求书的图号指定。
-2. 使用本地 Word、WPS 或当前环境的 DOCX 编辑能力。通过 OOXML 编辑时，保留对应的节属性、页眉关系、样式和媒体引用，保留包含公式或嵌入图件的段落，即使其中没有普通文本。插入图表或公式后同时保留所需资源和关系。
-3. 保存后重新打开或检查 DOCX 包。确认节页眉对应正确、文书顺序及权项编号可分辨。按源文逐项复核图、表、公式及紧跟它们的正文和图题，避免仅检查纯文本或只确认媒体文件存在。转换工具依靠节页眉识别分册。如果当前环境缺少可靠的 DOCX 组装能力，将已整理内容写入 `申请文件.md`，一并交付所用图件，并在核验记录注明需按模板组装 DOCX 后再转换。
+1. 优先使用经复核的结构化 Markdown 或现有五书 DOCX 作为转换输入。在核验记录注明本次采用的工作稿及其版本。继续编辑任一产物时，先确定哪份文件是本次转换的依据。
+2. 整理结构化 Markdown 时，用一个一级标题写发明名称。用「权利要求书」「说明书」「说明书摘要」及适用的「说明书附图」作二级标题。权项写为 `1.`、`2.` 开头的有序列表，各项独立成段。说明书标准章节用三级标题。使用普通段落、普通管道表格和 `math` 围栏中的水平分式及下标。附图独立成段，使用如 `![图1](figures/figure.png "width-mm=120")` 的图片表达，引用稿件目录下的 PNG 或 JPEG。摘要附图在请求书中用图号指定。 [结构化 Markdown 写法](references/官方XML转换与草稿导入.md#编排结构化-markdown)
+3. 对于超出本地转换范围的对象，使用官方模板副本在 Word、WPS 或可靠的 DOCX 编辑能力中组稿。保留节属性、页眉、样式及媒体关系，包括只有公式或图件的段落。无图稿包含权利要求书、说明书和摘要三个分册，有图稿增加说明书附图。缺少可靠的组包能力时保留工作稿及图件，记明哪部分需要在模板中组装。 [官方五书模板](assets/WORD转XML编辑器五书模板文件.docx)
 
 ### 3. 准备请求书填报资料
 
@@ -80,17 +80,17 @@ description: Prepare and verify CNIPA filing materials from Chinese invention di
 
 已由用户在系统中核对的敏感身份字段可在本地标记为「由用户在系统填写」，记录确认情况即可。尚无确认时标为待补信息。身份字段缺失时，仍可完成有依据的技术文书、XML 转换和分册检查。
 
-### 4. XML 转换和分册核验
+### 4. 生成 DOCX、XML ZIP 并核验分册
 
-1. 复核五书模板工作稿后，受支持的稿件优先用包内脚本生成 ZIP。脚本支持正文、显式顺序编号的权项、说明书的普通矩形表格和原生水平分式及下标、说明书附图节的嵌入式 PNG 或 JPEG。使用 Python 3.12，纯文本转换使用标准库，位图需要 Pillow 12，原生公式还需要 Matplotlib 3.10。使用当前环境可用的解释器，从 Skill 包根目录运行下列命令，将路径替换为当前工作稿和未占用的输出路径。
+1. 对受支持的工作稿运行 `build_filing.py`。脚本从同一份工作稿生成模板 DOCX 和 XML ZIP，保留受支持的普通矩形表格、水平分式及下标、嵌入式 PNG 或 JPEG。使用 Python 3.12。Markdown 读入需要 `markdown-it-py`，DOCX 写出需要 `lxml`，位图需要 Pillow，XML 公式渲染还需要 Matplotlib。从 Skill 包根目录运行下列命令，将输入和输出替换为当前工作稿及未占用的路径。
 
    ```bash
-   python scripts/docx_to_cnipa_zip.py "/path/to/申请文件.docx" "/path/to/申请文件.zip"
+   python scripts/build_filing.py "/path/to/审定稿.md" --docx "/path/to/申请文件.docx" --zip "/path/to/申请文件.zip"
    ```
 
-   退出码 `0` 表示已生成 ZIP。退出码 `1` 表示输入或路径错误，按诊断处理后重试。退出码 `3` 表示对象超出覆盖范围或缺少所需依赖，保留稿件和诊断。
-2. 包内转换路径不可用时，在具备兼容 Word 或 WPS 的 Windows 环境中使用国家知识产权局 Word 转 XML 编辑器，依次执行「一键添加标记」「五书 XML 转换」「制作压缩包」。当前环境中两条路径均不可用时，交付模板 DOCX、填报资料、核验记录和官方编辑器转换操作。接续时核对返回的 ZIP 对应当前稿件。 [XML 转换与草稿导入](references/官方XML转换与草稿导入.md)
-3. 记录 ZIP 的生成来源和对应工作稿版本。清点权利要求书 `100001`、说明书 `100002`、摘要 `100004` 和适用的说明书附图 `100003`。检查分册 XML 可读，图件和公式图片的包内引用指向可读资源。使用本地文件，读取 XML 时不自动解析外部实体。
+   已有需保留的五书 DOCX 时，用它作输入，仅指定 `--zip`。仅需生成 DOCX 时指定 `--docx`。专用于五书 DOCX 转 ZIP 的命令为 `python scripts/docx_to_cnipa_zip.py INPUT.docx OUTPUT.zip`。退出码 `0` 表示请求的产物已生成，`1` 表示输入或写入错误，`3` 表示对象超出覆盖范围或缺少依赖。按诊断决定修复输入、生成单一产物或使用官方编辑器。
+2. 需要官方转换时，在具备兼容 Word 或 WPS 的 Windows 环境中使用国家知识产权局 Word 转 XML 编辑器，依次执行「一键添加标记」「五书 XML 转换」「制作压缩包」。当前环境无法转换时，交付可用的模板 DOCX、填报资料、核验记录和转换操作。接续时核对返回的 ZIP 对应当前稿件。 [XML 转换与草稿导入](references/官方XML转换与草稿导入.md)
+3. 重新打开或检查 DOCX，核对分册节页眉、权项、正文与技术对象的内容和顺序。记录 ZIP 的生成来源和对应工作稿版本。清点权利要求书 `100001`、说明书 `100002`、摘要 `100004` 和适用的说明书附图 `100003`。检查分册 XML 可读，图件和公式图片的包内引用指向可读资源。使用本地文件，读取 XML 时不自动解析外部实体。
 4. 从官方预览组件或经授权的网页版草稿取得分册显示后，对照审定稿核验正文、权项引用、表格数据、图号、附图标记、公式和特殊字符。公式转成图片时，逐项检查原式和预览中的符号、上下标、分子分母和显示完整性。
 5. 分册缺失、引用损坏或预览出现实质差异时，记录具体位置、影响及恢复步骤。修正工作副本并重新转换。尚无可用预览时保留 ZIP 和已完成的检查，注明还需取得的预览。
 
@@ -120,9 +120,9 @@ description: Prepare and verify CNIPA filing materials from Chinese invention di
 
 ## 职责分工和资料
 
-Agent 负责输入判定、语义和权项溯源、产出模板 DOCX、检查正式材料并报告依据。包内脚本和官方编辑器分别按各自支持的范围执行确定性 XML 转换。官方预览组件和办理系统提供分册显示、上传及整包预览结果。
+Agent 负责输入判定、语义和权项溯源、审定工作稿、核对正式材料并记录依据。包内脚本负责把受支持的工作稿转换为模板 DOCX 和 XML ZIP。官方编辑器处理交接的模板 DOCX。官方预览组件和办理系统提供分册显示、上传及整包预览结果。
 
 | 何时查阅 | 资料 |
 | --- | --- |
 | 确认请求书字段、文书细则和核验依据 | [申请文件与核验](references/申请文件与核验.md) · [110101 发明专利请求书](assets/110101发明专利请求书.doc) |
-| 组装 DOCX、转换、处理报错或核对网页版草稿 | [官方五书模板](assets/WORD转XML编辑器五书模板文件.docx) · [本地转换脚本](scripts/docx_to_cnipa_zip.py) · [XML 转换与草稿导入](references/官方XML转换与草稿导入.md) |
+| 编排和转换工作稿、处理报错或核对网页版草稿 | [官方五书模板](assets/WORD转XML编辑器五书模板文件.docx) · [产物生成脚本](scripts/build_filing.py) · [XML 转换与草稿导入](references/官方XML转换与草稿导入.md) |

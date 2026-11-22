@@ -1,7 +1,8 @@
 """Compare CLI output with the two official-tool sample packages."""
 
+from contextlib import redirect_stderr
 import importlib.util
-from io import BytesIO
+from io import BytesIO, StringIO
 import os
 from pathlib import Path
 import re
@@ -11,15 +12,19 @@ import sys
 import tempfile
 import unittest
 from xml.etree import ElementTree as ET
+from unittest.mock import patch
 from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "chinese-patent-helper/scripts/docx_to_cnipa_zip.py"
+BUILD_SCRIPT = SCRIPT.with_name("build_filing.py")
 SAMPLES = ROOT / "references/验证样稿"
 NO_FIGURE = SAMPLES / "synthetic-no-figure.docx"
 WITH_FIGURE = SAMPLES / "synthetic-with-figure.docx"
 HAVE_IMAGES = all(importlib.util.find_spec(name) is not None for name in ("PIL", "matplotlib"))
+HAVE_MARKDOWN = importlib.util.find_spec("markdown_it") is not None
+HAVE_DOCX_WRITER = importlib.util.find_spec("lxml") is not None
 DOCUMENT_XML = "word/document.xml"
 
 
@@ -56,6 +61,66 @@ def description_blocks(description):
     return blocks
 
 
+def markdown_sample(directory, *, has_figure):
+    source = directory / ("synthetic-with-figure.md" if has_figure else "synthetic-no-figure.md")
+    content = """# 双点采样位移计算方法
+
+## 权利要求书
+
+1. 一种双点采样位移计算方法，其特征在于，包括：采集运动件在第一时刻的位置s₁和第二时刻的位置s₂，取得两次采样的时间间隔Δt；以s₂−s₁作为位移量，并按v=(s₂−s₁)/Δt计算平均速度。
+2. 根据权利要求1所述的双点采样位移计算方法，其特征在于，所述时间间隔Δt由同一计时器对两次采样计时得到，s₁和s₂采用相同的长度单位。
+
+## 说明书
+
+### 技术领域
+
+本发明涉及位移测量技术领域，具体涉及双点采样位移计算。
+
+### 背景技术
+
+连续采集多个位置点会增加直线运动件位移测量的数据量。
+
+### 发明内容
+
+采集两个位置点及采样间隔，求两个位置点之差作为位移量，以位移量除以采样间隔作为平均速度。
+"""
+    if has_figure:
+        content += """
+### 附图说明
+
+图1为采样位置示意图。
+"""
+    content += "\n### 具体实施方式\n\n"
+    if has_figure:
+        content += r"""参见图1，101表示第一次采样位置，102表示第二次采样位置。第一次采样记录s₁=12.0 mm，第二次采样记录s₂=36.0 mm，两次采样间隔Δt=0.40 s。
+
+表1 双点采样结果
+
+| 采样项目 | 第一次采样 | 第二次采样 |
+| --- | --- | --- |
+| 位置 s/mm | 12.0 | 36.0 |
+
+```math
+v=\frac{s_{2}−s_{1}}{Δt}
+```
+
+"""
+    else:
+        content += "第一次采样记录s₁=12.0 mm，第二次采样记录s₂=36.0 mm，两次采样间隔Δt=0.40 s。平均速度由v=(s₂−s₁)/Δt计算。\n\n"
+    content += """该时段的位移量为24.0 mm，平均速度为60.0 mm/s。
+
+## 说明书摘要
+
+本发明公开一种双点采样位移计算方法。采集运动件在两个时刻的位置s₁、s₂和两次采样间隔Δt，以s₂−s₁作为位移量，并按v=(s₂−s₁)/Δt计算平均速度。该方法用于直线运动件的位移测量。
+"""
+    if has_figure:
+        content += '\n## 说明书附图\n\n![图1](synthetic-figure.png "width-mm=141.6666667")\n'
+        with ZipFile(WITH_FIGURE) as archive:
+            (directory / "synthetic-figure.png").write_bytes(archive.read("word/media/synthetic-figure.png"))
+    source.write_text(content, encoding="utf-8")
+    return source
+
+
 class ConversionTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="cnipa-test-")
@@ -66,7 +131,10 @@ class ConversionTest(unittest.TestCase):
     def assert_sample(self, source, *, has_figure):
         result = run_cli(source, self.output, no_site=not has_figure)
         self.assertEqual(result.returncode, 0, result.stderr)
-        with ZipFile(self.output) as generated, ZipFile(source.with_suffix(".zip")) as official:
+        self.assert_package(self.output, source.with_suffix(".zip"), has_figure=has_figure)
+
+    def assert_package(self, actual, reference, *, has_figure):
+        with ZipFile(actual) as generated, ZipFile(reference) as official:
             self.assertIsNone(generated.testzip())
             self.assertEqual(set(generated.namelist()), set(official.namelist()))
             for code in ("100001", "100002", "100004", *(("100003",) if has_figure else ())):
@@ -170,6 +238,109 @@ class ConversionTest(unittest.TestCase):
         (self.workdir / "matplotlib.py").write_text("raise ImportError('test')\n", encoding="utf-8")
         env = os.environ | {"PYTHONPATH": str(self.workdir)}
         self.assert_failure(WITH_FIGURE, 3, env=env, location="说明书")
+
+    def run_build(self, source, *args):
+        return subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), str(source), *map(str, args)],
+            cwd=self.workdir, capture_output=True, text=True, timeout=60,
+        )
+
+    @unittest.skipUnless(HAVE_MARKDOWN and HAVE_DOCX_WRITER, "Markdown 和 DOCX 生成需要 markdown-it-py 和 lxml")
+    def test_both_inputs_and_docx_round_trip(self):
+        for original in (NO_FIGURE, WITH_FIGURE):
+            has_figure = original == WITH_FIGURE
+            if has_figure and not HAVE_IMAGES:
+                continue
+            for markdown in (False, True):
+                with self.subTest(sample=original.stem, markdown=markdown):
+                    source = markdown_sample(self.workdir, has_figure=has_figure) if markdown else original
+                    prefix = f"{original.stem}-{markdown}"
+                    docx = self.workdir / f"{prefix}.docx"
+                    xml_zip = self.workdir / f"{prefix}.zip"
+                    result = self.run_build(source, "--docx", docx, "--zip", xml_zip)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    reference = original.with_suffix(".zip")
+                    self.assert_package(xml_zip, reference, has_figure=has_figure)
+
+                    if has_figure:
+                        with ZipFile(docx) as archive:
+                            root = ET.fromstring(archive.read(DOCUMENT_XML))
+                        namespace = {"m": "http://schemas.openxmlformats.org/officeDocument/2006/math"}
+                        fraction = root.find(".//m:oMathPara/m:oMath/m:f", namespace)
+                        self.assertIsNotNone(fraction)
+                        self.assertEqual(text(fraction.find("m:num", namespace)), "s2−s1")
+                        self.assertEqual(text(fraction.find("m:den", namespace)), "Δt")
+                        self.assertEqual(len(fraction.findall(".//m:sSub", namespace)), 2)
+
+                    round_trip = self.workdir / f"{prefix}-round-trip.zip"
+                    result = run_cli(docx, round_trip, no_site=not has_figure)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assert_package(round_trip, reference, has_figure=has_figure)
+
+    @unittest.skipUnless(HAVE_MARKDOWN and HAVE_DOCX_WRITER, "Markdown 和 DOCX 生成需要 markdown-it-py 和 lxml")
+    def test_docx_only_preserves_formatted_scripts_and_breaks(self):
+        source = markdown_sample(self.workdir, has_figure=False)
+        contents = source.read_text(encoding="utf-8")
+        source.write_text(
+            contents.replace("s₁=12.0", "s<sub>1</sub>=12.0", 1).replace(
+                "背景技术\n\n", "背景技术\n\n上标x<sup>2</sup>  \n下一行。\n\n", 1
+            ),
+            encoding="utf-8",
+        )
+        docx = self.workdir / "out.docx"
+        result = self.run_build(source, "--docx", docx)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.output.exists())
+        result = run_cli(docx, self.output, no_site=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with ZipFile(self.output) as archive:
+            description = book(archive, "100002")
+        self.assertEqual(description.findtext(".//sub"), "1")
+        self.assertEqual(description.findtext(".//sup"), "2")
+        self.assertEqual(description.find(".//br").tail, "下一行。")
+
+    @unittest.skipUnless(HAVE_MARKDOWN, "Markdown 读入需要 markdown-it-py")
+    def test_markdown_rejects_missing_or_unsupported_objects(self):
+        for name, old, new, code, section in (
+            ("表格缺列", "| 位置 s/mm | 12.0 | 36.0 |", "| 位置 s/mm | 12.0 |", 3, "说明书"),
+            ("不支持的公式", r"\frac", r"\sqrt", 3, "说明书"),
+            ("缺图", "synthetic-figure.png", "absent.png", 1, "说明书附图"),
+        ):
+            with self.subTest(case=name):
+                source = markdown_sample(self.workdir, has_figure=True)
+                contents = source.read_text(encoding="utf-8").replace(old, new, 1)
+                source.write_text(contents, encoding="utf-8")
+                result = self.run_build(source, "--zip", self.output)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(section, result.stderr)
+                self.assertFalse(self.output.exists())
+                self.assertEqual(source.read_text(encoding="utf-8"), contents)
+
+    @unittest.skipUnless(HAVE_DOCX_WRITER, "DOCX 写出需要 lxml")
+    def test_multi_output_conflict_and_write_failure(self):
+        docx = self.workdir / "out.docx"
+        self.output.write_bytes(b"existing")
+        result = self.run_build(NO_FIGURE, "--docx", docx, "--zip", self.output)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.output.read_bytes(), b"existing")
+        self.assertFalse(docx.exists())
+        self.output.unlink()
+
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        from build_filing import build
+
+        open_path = Path.open
+
+        def fail_on_zip(target, mode, *args, **kwargs):
+            if target == self.output and mode == "xb":
+                raise PermissionError("simulated second output failure")
+            return open_path(target, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", fail_on_zip), redirect_stderr(StringIO()):
+            self.assertEqual(build(NO_FIGURE, docx=docx, zip_path=self.output), 1)
+        self.assertFalse(docx.exists())
+        self.assertFalse(self.output.exists())
 
 
 if __name__ == "__main__":
