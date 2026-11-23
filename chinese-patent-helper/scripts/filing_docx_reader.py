@@ -1,6 +1,7 @@
 """Read a supported CNIPA template DOCX into the filing document model."""
 
 from io import BytesIO
+from itertools import chain
 import posixpath
 import re
 from urllib.parse import unquote, urlsplit
@@ -84,6 +85,7 @@ class DocxReader:
         self.archive = archive
         self.location = "DOCX"
         self.relationships = {}
+        self.character_styles = None
         relationships = self.xml("word/_rels/document.xml.rels")
         if relationships.tag != f"{{{PKG}}}Relationships":
             raise InvalidDocument("无法识别 DOCX 主文档的关系文件")
@@ -147,6 +149,50 @@ class DocxReader:
         if blocks:
             raise InvalidDocument("DOCX 结尾缺少正文分节属性")
 
+    def style_chain(self, reference):
+        if reference is None:
+            return
+        if self.character_styles is None:
+            keys = [key for key, rel in self.relationships.items() if rel.get("Type") == f"{REL}/styles"]
+            if len(keys) != 1:
+                raise InvalidDocument(f"{self.location} 字符样式表关系缺失或重复")
+            root = self.xml(self.target(keys[0], "styles"))
+            styles = {}
+            for style in root.findall("w:style[@w:type='character']", NS):
+                key = style.get(qname("w:styleId"))
+                if not key or key in styles:
+                    raise InvalidDocument(f"{self.location} 字符样式编号缺失或重复 {key!r}")
+                styles[key] = style
+            self.character_styles = styles
+        seen = set()
+        while reference is not None:
+            key = reference.get(qname("w:val"))
+            if key not in self.character_styles or key in seen:
+                raise InvalidDocument(f"{self.location} 字符样式缺失或循环引用 {key!r}")
+            seen.add(key)
+            style = self.character_styles[key]
+            yield style.find("w:rPr", NS)
+            reference = style.find("w:basedOn", NS)
+
+    def run_script(self, properties):
+        if properties is None:
+            return None
+        alignment = None
+        reference = properties.find("w:rStyle", NS)
+        for layer in chain((properties,), self.style_chain(reference)):
+            if layer is None:
+                continue
+            if any(layer.find(f"w:{tag}", NS) is not None for tag in (
+                "rPrChange", "vanish", "webHidden", "position", "strike", "dstrike",
+            )):
+                raise UnsupportedDocument(f"{self.location} 含有隐藏、偏移、删除线或修订文字")
+            value = layer.find("w:vertAlign", NS)
+            if value is not None and alignment is None:
+                alignment = value.get(qname("w:val"))
+                if alignment not in {"subscript", "superscript", "baseline"}:
+                    raise InvalidDocument(f"{self.location} 上下标属性无效")
+        return {"subscript": "sub", "superscript": "sup"}.get(alignment)
+
     def paragraph(self, paragraph, *, maths=False, drawing=False):
         parts = []
         for node in paragraph:
@@ -156,19 +202,7 @@ class DocxReader:
                 if node.find("w:pPrChange", NS) is not None:
                     raise UnsupportedDocument(f"{self.location} 含有未处理的段落修订")
             elif node.tag == qname("w:r"):
-                properties = node.find("w:rPr", NS)
-                script = None
-                if properties is not None:
-                    if any(properties.find(f"w:{tag}", NS) is not None for tag in (
-                        "rPrChange", "vanish", "webHidden", "position", "strike", "dstrike",
-                    )):
-                        raise UnsupportedDocument(f"{self.location} 含有隐藏、偏移、删除线或修订文字")
-                    alignment = properties.find("w:vertAlign", NS)
-                    if alignment is not None:
-                        value = alignment.get(qname("w:val"))
-                        if value not in {"subscript", "superscript", "baseline"}:
-                            raise InvalidDocument(f"{self.location} 上下标属性无效")
-                        script = {"subscript": "sub", "superscript": "sup", "baseline": None}[value]
+                script = self.run_script(node.find("w:rPr", NS))
                 for child in node:
                     if child.tag == qname("w:rPr"):
                         continue
@@ -310,7 +344,7 @@ class DocxReader:
                 content.append(Heading(text.strip(), self.location))
             elif with_figures:
                 objects = [part for part in parts if not isinstance(part, str)]
-                if pending_figure is None and len(objects) == 1 and objects[0].tag == qname("w:drawing") and all(
+                if pending_figure is None and len(objects) == 1 and isinstance(objects[0], ET.Element) and all(
                     not part.strip() for part in parts if isinstance(part, str)
                 ):
                     pending_figure = (objects[0], self.location)

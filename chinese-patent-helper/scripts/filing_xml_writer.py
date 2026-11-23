@@ -2,6 +2,7 @@
 
 from collections import Counter
 from io import BytesIO
+from pathlib import Path
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -21,6 +22,7 @@ def prolog(root):
 
 
 DPI = 300
+SRGB_PROFILE = Path(__file__).resolve().parent.parent / "assets" / "sRGB-v4.icc"
 
 
 def math_tex(expression):
@@ -122,6 +124,22 @@ class XmlBook:
                     ET.SubElement(entry, "br")
 
     @staticmethod
+    def design_cmyk(source, figure):
+        location = f"{figure.location}（{figure.label}）"
+        profile = source.info.get("icc_profile")
+        if not profile:
+            raise UnsupportedDocument(f"{location} CMYK 图样缺少源 ICC 配置，请提供经确认的 sRGB 副本")
+        try:
+            from PIL import ImageCms
+        except ImportError as exc:
+            raise UnsupportedDocument(f"{location} 缺少 Pillow 色彩管理组件，请提供经确认的 sRGB 副本") from exc
+        try:
+            target = ImageCms.getOpenProfile(str(SRGB_PROFILE))
+            return ImageCms.profileToProfile(source, BytesIO(profile), target, outputMode="RGB")
+        except (ImageCms.PyCMSError, ImportError, OSError, ValueError) as exc:
+            raise UnsupportedDocument(f"{location} ICC 色彩转换失败，请提供经确认的 sRGB 副本（{exc}）") from exc
+
+    @staticmethod
     def raster(figure, *, design=False):
         try:
             from PIL import Image, ImageOps
@@ -130,6 +148,8 @@ class XmlBook:
         size = (figure.width_emu / EMU_PER_MM, figure.height_emu / EMU_PER_MM)
         with Image.open(BytesIO(figure.data)) as source:
             source = ImageOps.exif_transpose(source)
+            if design and source.mode == "CMYK":
+                source = XmlBook.design_cmyk(source, figure)
             profile = source.info.get("icc_profile") if design and source.mode in ("RGB", "RGBA", "P") else None
             if design:
                 if abs(size[0] * source.height / source.width - size[1]) > 0.1:

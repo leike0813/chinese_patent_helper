@@ -204,8 +204,9 @@ class Filing:
         if patent_type == "utility-model" and not self.figures:
             raise InvalidDocument("实用新型缺少必要的说明书附图")
         for index, figure in enumerate(self.figures, 1):
-            if patent_type == "utility-model" and "".join(figure.label.split()) != f"图{index}":
-                raise InvalidDocument(f"{figure.location} 实用新型附图应按图1、图2顺序编号，此处应为图{index}")
+            label = "".join(figure.label.split())
+            if label != f"图{index}":
+                raise InvalidDocument(f"{figure.location} 说明书附图实际为{label}，应为图{index}")
             if not all(0 < size <= MAX_FIGURE_EMU for size in (figure.width_emu, figure.height_emu)):
                 raise UnsupportedDocument(f"{figure.location} 附图显示尺寸超出支持范围")
         paragraphs = [self.title, *self.abstract, *(claim.paragraph for claim in self.claims)]

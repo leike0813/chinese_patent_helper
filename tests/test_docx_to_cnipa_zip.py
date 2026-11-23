@@ -269,10 +269,44 @@ class ConversionTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("说明书附图", result.stderr)
         self.assertFalse(target.exists())
-        broken = self.rewrite(docx, lambda xml: xml.replace(">图2</", ">图3</"))
-        target = self.workdir / "misnumbered.zip"
+        shutil.copytree(sample / "figures", self.workdir / "figures")
+        markdown = source.read_text(encoding="utf-8")
+        for name, labels, actual, expected in (
+            ("duplicate", ("图1", "图1"), "图1", "图2"),
+            ("gap", ("图1", "图3"), "图3", "图2"),
+        ):
+            replacements = iter(labels)
+            variant = self.workdir / f"md-{name}.md"
+            variant.write_text(
+                re.sub(
+                    r"(!\[)图[12](\]\()",
+                    lambda match: f"{match[1]}{next(replacements)}{match[2]}",
+                    markdown,
+                ),
+                encoding="utf-8",
+            )
+            target = self.workdir / f"md-{name}.zip"
+            result = self.run_build(variant, "--patent-type", "invention", "--zip", target)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("说明书附图", result.stderr)
+            self.assertIn(f"实际为{actual}", result.stderr)
+            self.assertIn(f"应为{expected}", result.stderr)
+            self.assertFalse(target.exists())
+
+        broken = self.rewrite(
+            docx,
+            lambda xml: re.sub(
+                r">图([12])</",
+                lambda match: f">{'图2' if match[1] == '1' else '图1'}</",
+                xml,
+            ),
+        )
+        target = self.workdir / "docx-out-of-order.zip"
         result = run_cli(broken, target, patent_type="utility-model")
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("说明书附图正文块", result.stderr)
+        self.assertIn("实际为图2", result.stderr)
+        self.assertIn("应为图1", result.stderr)
         self.assertFalse(target.exists())
 
     @unittest.skipUnless(HAVE_DESIGN, "外观设计工作稿需要读写及图像依赖")
@@ -306,6 +340,59 @@ class ConversionTest(unittest.TestCase):
             self.assertIn("用于标记书页位置", brief)
             self.assertIn("最能表明设计要点的图片或照片：设计1主视图", brief)
             self.assertIn("基本设计：设计1", brief)
+
+    @unittest.skipUnless(HAVE_DESIGN, "外观设计工作稿需要读写及图像依赖")
+    def test_design_cmyk_color(self):
+        from PIL import Image
+
+        try:
+            from PIL import ImageCms
+        except ImportError:
+            self.skipTest("CMYK 配置对照需要 Pillow ImageCms")
+        # CC0 fixture from https://github.com/saucecontrol/Compact-ICC-Profiles
+        profile = (ROOT / "tests/fixtures/CGATS001Compat-v2-micro.icc").read_bytes()
+        source = self.workdir / "design.md"
+        source.write_text(
+            '# 杯垫\n\n## 外观设计图片或照片\n\n![主视图](view.jpg "width-mm=50")\n'
+            '\n## 外观设计简要说明\n\n产品用途：承托杯具。\n\n设计要点：颜色。\n'
+            '\n最能表明设计要点的图片或照片：主视图\n', encoding="utf-8",
+        )
+        view = self.workdir / "view.jpg"
+        sample = Image.new("CMYK", (40, 40), (255, 0, 0, 0))
+        sample.save(view, icc_profile=profile)
+        with Image.open(view) as image:
+            expected = ImageCms.profileToProfile(
+                image, BytesIO(profile), ImageCms.createProfile("sRGB"), outputMode="RGB"
+            ).getpixel((20, 20))
+        docx = self.workdir / "design.docx"
+        result = self.run_build(source, "--patent-type", "design", "--docx", docx, "--zip", self.output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        again = self.workdir / "again.zip"
+        result = run_cli(docx, again, patent_type="design")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with ZipFile(self.output) as archive, ZipFile(again) as rebuilt:
+            member = "130001/" + book(archive, "130001").findtext("image/physical-name")
+            data = archive.read(member)
+            self.assertEqual(data, rebuilt.read(member))
+        with Image.open(BytesIO(data)) as converted:
+            actual = converted.getpixel((converted.width // 2, converted.height // 2))
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(actual, expected)), 3)
+            self.assertIn("srgb", ImageCms.getProfileDescription(BytesIO(converted.info["icc_profile"])).lower())
+
+        for invalid in (b"", b"damaged ICC"):
+            with self.subTest(profile=invalid):
+                sample.save(view, icc_profile=invalid)
+                pending = self.workdir / "pending.docx"
+                target = self.workdir / "invalid.zip"
+                result = self.run_build(source, "--patent-type", "design", "--docx", pending, "--zip", target)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn("主视图", result.stderr)
+                self.assertFalse(target.exists())
+                self.assertFalse(pending.exists())
+        result = self.run_build(source, "--patent-type", "design", "--docx", pending)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with ZipFile(pending) as archive:
+            self.assertIn(view.read_bytes(), [archive.read(n) for n in archive.namelist() if n.startswith("word/media/")])
 
     @unittest.skipUnless(HAVE_DESIGN, "外观设计工作稿需要读写及图像依赖")
     def test_design_rejects_unresolved_references(self):
@@ -377,6 +464,54 @@ class ConversionTest(unittest.TestCase):
         self.assertEqual(description.findtext(".//sub"), "1")
         self.assertEqual(description.findtext(".//sup"), "2")
         self.assertEqual(description.find(".//br").tail, "下一行。")
+
+    def test_claim_character_styles(self):
+        w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        with ZipFile(NO_FIGURE) as archive:
+            members = {name: archive.read(name) for name in archive.namelist()}
+        document = ET.fromstring(members[DOCUMENT_XML])
+        claim = next(p for p in document.iter(w + "p") if text(p).startswith("1."))
+        for literal, style_id, direct in (
+            ("面积10 m", None, None), ("2", "RaisedUnit", None), ("，位置s", None, None),
+            ("1", "Index", None), ("，x", "RaisedUnit", "baseline"),
+            ("2", "Index", "superscript"), ("。", None, None),
+        ):
+            run = ET.SubElement(claim, w + "r")
+            if style_id:
+                props = ET.SubElement(run, w + "rPr")
+                ET.SubElement(props, w + "rStyle", {w + "val": style_id})
+                if direct:
+                    ET.SubElement(props, w + "vertAlign", {w + "val": direct})
+            ET.SubElement(run, w + "t").text = literal
+        members[DOCUMENT_XML] = ET.tostring(document)
+        styles = ET.fromstring(members["word/styles.xml"])
+        exponent = ET.SubElement(styles, w + "style", {w + "type": "character", w + "styleId": "Exponent"})
+        ET.SubElement(ET.SubElement(exponent, w + "rPr"), w + "vertAlign", {w + "val": "superscript"})
+        index = ET.SubElement(styles, w + "style", {w + "type": "character", w + "styleId": "Index"})
+        ET.SubElement(ET.SubElement(index, w + "rPr"), w + "vertAlign", {w + "val": "subscript"})
+        raised = ET.SubElement(styles, w + "style", {w + "type": "character", w + "styleId": "RaisedUnit"})
+        parent = ET.SubElement(raised, w + "basedOn")
+        for base in ("Exponent", "Missing", "RaisedUnit"):
+            with self.subTest(base=base):
+                parent.set(w + "val", base)
+                members["word/styles.xml"] = ET.tostring(styles)
+                source = self.workdir / f"{base}.docx"
+                with ZipFile(source, "w") as archive:
+                    for name, data in members.items():
+                        archive.writestr(name, data)
+                target = source.with_suffix(".zip")
+                if base != "Exponent":
+                    self.assert_failure(source, 1, output=target, location="权利要求书")
+                    continue
+                result = run_cli(source, target, no_site=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                with ZipFile(target) as archive:
+                    paragraph = book(archive, "100001").find(".//claim-text")
+                self.assertTrue(paragraph.text.endswith("面积10 m"))
+                self.assertEqual(
+                    [(part.tag, part.text, part.tail) for part in paragraph],
+                    [("sup", "2", "，位置s"), ("sub", "1", "，x"), ("sup", "2", "。")],
+                )
 
     @unittest.skipUnless(HAVE_MARKDOWN, "Markdown 读入需要 markdown-it-py")
     def test_markdown_rejects_missing_or_unsupported_objects(self):
