@@ -6,8 +6,8 @@ import re
 from urllib.parse import unquote, urlsplit
 
 from filing_ir import (
-    EMU_PER_MM, FIGURE_LABEL, HEADINGS, INVALID_XML_CHAR, MAX_FIGURE_EMU, Break, Claim, Equation,
-    Figure, Filing, Fraction, Heading, InvalidDocument, Paragraph, Script,
+    DESIGN_BRIEF, DESIGN_VIEWS, EMU_PER_MM, FIGURE_LABEL, HEADINGS, INVALID_XML_CHAR, MAX_FIGURE_EMU,
+    Break, Claim, DesignFiling, Equation, Figure, Filing, Fraction, Heading, InvalidDocument, Paragraph, Script,
     Subscript, Table, UnsupportedDocument, valid_math_text,
 )
 
@@ -114,13 +114,15 @@ def read_table(node, lines, location):
     return Table(tuple(rows), (1,) * width, location)
 
 
-def read_figure(node, directory, location):
+def read_figure(node, directory, location, *, design=False):
     parts = node.children[0].children if node.type == "paragraph" else ()
     if len(parts) != 1 or parts[0].type != "image":
         raise UnsupportedDocument(f"{location} 附图必须是单独成段的 Markdown 图片")
     image = parts[0]
     label = image.content.strip()
-    if not FIGURE_LABEL.fullmatch(label):
+    if design and not label:
+        raise InvalidDocument(f"{location} 图片替代文字需为完整视图名")
+    if not design and not FIGURE_LABEL.fullmatch(label):
         raise UnsupportedDocument(f"{location} 图片替代文字需为图号，例如图1")
     spec = re.fullmatch(r"width-mm=([0-9]+(?:\.[0-9]+)?)", image.attrs.get("title", ""))
     if spec is None:
@@ -157,13 +159,36 @@ def read_figure(node, directory, location):
             kind = raster.format
             if kind not in {"PNG", "JPEG"} or getattr(raster, "is_animated", False):
                 raise UnsupportedDocument(f"{location} 附图需为单帧 PNG 或 JPEG")
+            if design:
+                raster.load()
             pixels_w, pixels_h = ImageOps.exif_transpose(raster).size
     except (OSError, Image.DecompressionBombError) as exc:
         raise InvalidDocument(f"{location} 附图无法解码 {src!r} ({exc})") from exc
     return Figure(label, data, kind, round(width * EMU_PER_MM), round(width * EMU_PER_MM * pixels_h / pixels_w), location)
 
 
-def read_markdown(path):
+def read_design(blocks, directory):
+    title_location = f"产品名称 第 {blocks[0].map[0] + 1} 行"
+    title = heading_text(blocks[0], title_location)
+    books = {}
+    section = None
+    for node in blocks[1:]:
+        location = f"{section or 'Markdown'} 第 {node.map[0] + 1} 行"
+        if node.tag == "h2":
+            section = heading_text(node, location)
+            if section not in (DESIGN_VIEWS, DESIGN_BRIEF) or section in books:
+                raise UnsupportedDocument(f"{location} 分册未知或重复 {section!r}")
+            books[section] = []
+        elif section == DESIGN_VIEWS:
+            books[section].append(read_figure(node, directory, location, design=True))
+        elif section == DESIGN_BRIEF and node.type == "paragraph":
+            books[section].append(Paragraph(inline_markup(node.children[0], location), location))
+        else:
+            raise UnsupportedDocument(f"{location} 外观稿需在分册标题下编排独立图片或简要说明纯文本段落")
+    return DesignFiling(title, tuple(books.get(DESIGN_BRIEF, ())), tuple(books.get(DESIGN_VIEWS, ())))
+
+
+def read_markdown(path, patent_type="invention"):
     try:
         from markdown_it import MarkdownIt
         from markdown_it.tree import SyntaxTreeNode
@@ -183,12 +208,14 @@ def read_markdown(path):
         reference = next(iter(env["references"].values()))
         raise UnsupportedDocument(f"Markdown 第 {reference['map'][0] + 1} 行需使用直接引用的附图路径")
     if not blocks or blocks[0].tag != "h1":
-        raise InvalidDocument("Markdown 首个内容块需为一级发明名称")
-    title_loc = f"发明名称 第 {blocks[0].map[0] + 1} 行"
+        raise InvalidDocument("Markdown 首个内容块需为写明申请名称的一级标题")
+    directory = path.parent.resolve()
+    if patent_type == "design":
+        return read_design(blocks, directory)
+    title_loc = f"申请名称 第 {blocks[0].map[0] + 1} 行"
     title = Paragraph(inline_markup(blocks[0].children[0], title_loc), title_loc)
     books = {}
     section = None
-    directory = path.parent.resolve()
     for node in blocks[1:]:
         location = f"{section or 'Markdown'} 第 {node.map[0] + 1} 行"
         if node.tag == "h2":

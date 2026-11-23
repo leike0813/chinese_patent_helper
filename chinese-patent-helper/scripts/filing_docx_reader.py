@@ -8,7 +8,8 @@ from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
 from filing_ir import (
-    FIGURE_LABEL, Break, Claim, Equation, Figure, Filing, Fraction, HEADINGS, Heading,
+    DESIGN_BRIEF, DESIGN_TITLE, DESIGN_VIEWS, FIGURE_LABEL, Break, Claim, DesignFiling,
+    Equation, Figure, Filing, Fraction, HEADINGS, Heading,
     InvalidDocument, Paragraph, Script, Subscript, Table, UnsupportedDocument, valid_math_text,
 )
 
@@ -120,7 +121,7 @@ class DocxReader:
             raise InvalidDocument(f"{self.location} 资源路径超出 DOCX {target}")
         return path
 
-    def sections(self):
+    def sections(self, names=SECTIONS):
         body = self.xml("word/document.xml").find("w:body", NS)
         if body is None:
             raise InvalidDocument("DOCX 缺少主文档正文")
@@ -139,7 +140,7 @@ class DocxReader:
                 raise UnsupportedDocument(f"{self.location} 缺少模板默认页眉")
             header = self.xml(self.target(header_ref.get(qname("r:id")), "header"))
             name = "".join(node.text or "" for node in header.iter(qname("w:t"))).strip()
-            if name not in SECTIONS:
+            if name not in names:
                 raise UnsupportedDocument(f"{self.location} 无法识别页眉 {name!r}")
             yield name, blocks
             blocks = []
@@ -283,6 +284,7 @@ class DocxReader:
     def book(self, name, blocks):
         content = []
         pending_figure = None
+        with_figures = name in ("说明书附图", DESIGN_VIEWS)
         for index, node in blocks:
             self.location = f"{name}正文块 {index}"
             if node.tag == qname("w:tbl") and name == "说明书" and len(content):
@@ -291,7 +293,7 @@ class DocxReader:
             if node.tag != qname("w:p"):
                 raise UnsupportedDocument(f"{self.location} 不是受支持的段落或普通说明书表格")
             parts = self.paragraph(
-                node, maths=name == "说明书" and bool(content), drawing=name == "说明书附图",
+                node, maths=name == "说明书" and bool(content), drawing=with_figures,
             )
             text = plain(parts)
             if text is not None and not text.strip():
@@ -306,23 +308,40 @@ class DocxReader:
                 content.append(Claim(int(match[1]), paragraph))
             elif name == "说明书" and content and text is not None and text.strip() in HEADINGS:
                 content.append(Heading(text.strip(), self.location))
-            elif name == "说明书附图":
+            elif with_figures:
                 objects = [part for part in parts if not isinstance(part, str)]
                 if pending_figure is None and len(objects) == 1 and objects[0].tag == qname("w:drawing") and all(
                     not part.strip() for part in parts if isinstance(part, str)
                 ):
                     pending_figure = (objects[0], self.location)
-                elif pending_figure is not None and text is not None and FIGURE_LABEL.fullmatch(text.strip()):
+                elif pending_figure is not None and text is not None and (
+                    name == DESIGN_VIEWS or FIGURE_LABEL.fullmatch(text.strip())
+                ):
                     drawing, self.location = pending_figure
                     content.append(self.figure(drawing, text.strip()))
                     pending_figure = None
                 else:
-                    raise UnsupportedDocument(f"{self.location} 附图需要独立的嵌入图片段及紧随其后的图号段")
+                    raise UnsupportedDocument(f"{self.location} 需要独立的嵌入图片段及紧随其后的图号或视图名")
             else:
                 content.append(Paragraph(tuple(parts), self.location))
         if pending_figure is not None:
-            raise UnsupportedDocument(f"{pending_figure[1]} 附图缺少图号")
+            raise UnsupportedDocument(f"{pending_figure[1]} 图片缺少图号或视图名")
         return tuple(content)
+
+    def read_design(self):
+        books = {}
+        for name, blocks in self.sections((DESIGN_VIEWS, DESIGN_BRIEF)):
+            if name in books:
+                raise UnsupportedDocument(f"{name} 出现在多个 DOCX 节")
+            books[name] = self.book(name, blocks)
+        if not books.get(DESIGN_BRIEF):
+            raise InvalidDocument(f"DOCX 缺少必要分册 {DESIGN_BRIEF}")
+        first, *brief = books[DESIGN_BRIEF]
+        text = plain(first.parts)
+        title = re.fullmatch(rf"{DESIGN_TITLE}[：:]\s*(.+)", text.strip()) if text else None
+        if not title:
+            raise InvalidDocument(f"{first.location} 首段需为「{DESIGN_TITLE}：…」")
+        return DesignFiling(title[1].strip(), tuple(brief), books.get(DESIGN_VIEWS, ()))
 
     def read_filing(self):
         books = {}
@@ -349,10 +368,12 @@ class DocxReader:
         return Filing(title, books["权利要求书"], tuple(description), books["说明书摘要"], books.get("说明书附图", ()))
 
 
-def read_docx(path):
+def read_docx(path, patent_type="invention"):
     with ZipFile(path) as archive:
         reader = DocxReader(archive)
         try:
+            if patent_type == "design":
+                return reader.read_design()
             return reader.read_filing()
         except (InvalidDocument, UnsupportedDocument):
             raise

@@ -5,14 +5,21 @@ from io import BytesIO
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from filing_ir import EMU_PER_MM, Break, Equation, Fraction, Heading, Script, Table, UnsupportedDocument
+from filing_ir import (
+    DESIGN_REPRESENTATIVE, DESIGN_TITLE, EMU_PER_MM, Break, DesignFiling, Equation,
+    Fraction, Heading, InvalidDocument, Script, Table, UnsupportedDocument, view_name,
+)
 
 
-PROLOG = (
-    '\ufeff<?xml version="1.0" encoding="UTF-8"?>\r\n'
-    '<!DOCTYPE cn-application-body SYSTEM "/dtdandxsl/cn-application-body-20080416.dtd"[]>\r\n'
-    '<?xml-stylesheet type="text/xsl" href="/dtdandxsl/showxml.xsl"?>\r\n'
-).encode("utf-8")
+def prolog(root):
+    doctype = f'<!DOCTYPE {root} SYSTEM "/dtdandxsl/{root}-20080416.dtd"[]>\r\n' if root != "authorization" else ""
+    return (
+        '\ufeff<?xml version="1.0" encoding="UTF-8"?>\r\n'
+        + doctype
+        + '<?xml-stylesheet type="text/xsl" href="/dtdandxsl/showxml.xsl"?>\r\n'
+    ).encode("utf-8")
+
+
 DPI = 300
 
 
@@ -29,11 +36,14 @@ def math_tex(expression):
 
 
 class XmlBook:
-    def __init__(self, archive, code, tag):
+    def __init__(self, archive, code, tag, *, root_tag="cn-application-body"):
         self.archive = archive
         self.code = code
-        self.root = ET.Element("cn-application-body", lang="zh", country="CN")
-        self.body = ET.SubElement(self.root, tag)
+        self.root = ET.Element(root_tag)
+        self.body = self.root
+        if tag is not None:
+            self.root.attrib.update(lang="zh", country="CN")
+            self.body = ET.SubElement(self.root, tag)
         self.counts = Counter()
         self.images = {}
 
@@ -42,11 +52,15 @@ class XmlBook:
         index = self.counts[kind]
         return {"id": f"{prefix}{index:04}", "num": f"{index:04}"}
 
-    def image(self, parent, index, image, millimetres, *, inline):
+    def jpeg(self, index, image, profile=None):
         filename = f"{self.code}_{index}.jpg"
         output = BytesIO()
-        image.save(output, "JPEG", dpi=(DPI, DPI), quality=95, subsampling=0)
+        image.save(output, "JPEG", dpi=(DPI, DPI), quality=95, subsampling=0, icc_profile=profile)
         self.images[filename] = output.getvalue()
+        return filename
+
+    def image(self, parent, index, image, millimetres, *, inline):
+        filename = self.jpeg(index, image)
         width, height = (str(max(1, int(value))) for value in millimetres)
         ET.SubElement(
             parent, "img", id=f"{'if' if inline else 'idf'}{index:04}", file=filename,
@@ -89,8 +103,8 @@ class XmlBook:
             elif isinstance(part, Equation):
                 self.equation(element, part, paragraph.location)
 
-    def paragraph(self):
-        return ET.SubElement(self.body, "p", self.number("p", "p"), Italic="1")
+    def paragraph(self, *, italic="1"):
+        return ET.SubElement(self.body, "p", self.number("p", "p"), Italic=italic)
 
     def table(self, block):
         tables = ET.SubElement(self.paragraph(), "tables", self.number("table", "tabl"))
@@ -107,55 +121,98 @@ class XmlBook:
                     self.inline(entry, paragraph)
                     ET.SubElement(entry, "br")
 
-    def figure(self, figure):
+    @staticmethod
+    def raster(figure, *, design=False):
         try:
             from PIL import Image, ImageOps
         except ImportError as exc:
             raise UnsupportedDocument(f"{figure.location} 位图转换需要 Pillow ({exc})") from exc
         size = (figure.width_emu / EMU_PER_MM, figure.height_emu / EMU_PER_MM)
-        pixels = tuple(max(1, round(mm / 25.4 * DPI)) for mm in size)
         with Image.open(BytesIO(figure.data)) as source:
-            raster = ImageOps.exif_transpose(source).convert("RGBA").resize(pixels, Image.Resampling.LANCZOS)
+            source = ImageOps.exif_transpose(source)
+            profile = source.info.get("icc_profile") if design and source.mode in ("RGB", "RGBA", "P") else None
+            if design:
+                if abs(size[0] * source.height / source.width - size[1]) > 0.1:
+                    raise InvalidDocument(f"{figure.location} 外观图片显示比例与原图不一致")
+                pixels_w = max(1, round(size[0] / 25.4 * DPI))
+                pixels = (pixels_w, max(1, round(pixels_w * source.height / source.width)))
+            else:
+                pixels = tuple(max(1, round(mm / 25.4 * DPI)) for mm in size)
+            raster = source.convert("RGBA").resize(pixels, Image.Resampling.LANCZOS)
         white = Image.new("RGB", pixels, "white")
         white.paste(raster, mask=raster.getchannel("A"))
+        return white, size, profile
+
+    def figure(self, figure):
+        white, size, _ = self.raster(figure)
         element = ET.SubElement(self.body, "figure", self.number("figure", "f"), **{"figure-labels": figure.label})
         self.image(element, self.counts["figure"], white, size, inline=True)
 
     def write(self):
-        self.archive.writestr(f"{self.code}/{self.code}.xml", PROLOG + ET.tostring(self.root, encoding="utf-8"))
+        self.archive.writestr(f"{self.code}/{self.code}.xml", prolog(self.root.tag) + ET.tostring(self.root, encoding="utf-8"))
         for filename, data in sorted(self.images.items()):
             self.archive.writestr(f"{self.code}/{filename}", data)
+
+
+def _design_books(filing, archive):
+    representative = view_name(filing.fields()[DESIGN_REPRESENTATIVE])
+    drawings = XmlBook(archive, "130001", None, root_tag="authorization")
+    for index, view in enumerate(filing.views, 1):
+        raster, _, profile = drawings.raster(view, design=True)
+        image = ET.SubElement(drawings.body, "image")
+        ET.SubElement(image, "physical-name").text = drawings.jpeg(index, raster, profile)
+        ET.SubElement(image, "logical-name").text = view.label
+        ET.SubElement(image, "fengpi-flag").text = "1" if view_name(view.label) == representative else "0"
+    drawings.write()
+
+    brief = XmlBook(archive, "130002", "cn-brief", root_tag="cn-design-application-body")
+    brief.paragraph(italic="0").text = f"{DESIGN_TITLE}：{filing.title}"
+    names = {view_name(view.label): view.label for view in filing.views}
+    for paragraph in filing.brief:
+        value = "".join(paragraph.parts)
+        field, separator, reference = value.replace(":", "：", 1).partition("：")
+        if separator and field.strip() == DESIGN_REPRESENTATIVE:
+            value = f"{field}：{names[view_name(reference)]}"
+        brief.paragraph(italic="0").text = value
+    brief.write()
+
+
+def _technical_books(filing, archive):
+    claims = XmlBook(archive, "100001", "cn-claims")
+    for item in filing.claims:
+        claim = ET.SubElement(claims.body, "claim", id=f"cl{item.number:03}", num=str(item.number))
+        claims.inline(ET.SubElement(claim, "claim-text"), item.paragraph)
+    claims.write()
+
+    description = XmlBook(archive, "100002", "description")
+    description.inline(ET.SubElement(description.body, "invention-title"), filing.title)
+    for block in filing.description:
+        if isinstance(block, Heading):
+            attrs = description.number("heading", "h")
+            ET.SubElement(description.body, "heading", id=attrs["id"], level="2").text = block.text
+        elif isinstance(block, Table):
+            description.table(block)
+        else:
+            description.inline(description.paragraph(), block)
+    description.write()
+
+    if filing.figures:
+        drawings = XmlBook(archive, "100003", "cn-drawings")
+        for figure in filing.figures:
+            drawings.figure(figure)
+        drawings.write()
+
+    abstract = XmlBook(archive, "100004", "cn-abstract")
+    for paragraph in filing.abstract:
+        abstract.inline(abstract.paragraph(), paragraph)
+    abstract.write()
 
 
 def render_zip(filing):
     output = BytesIO()
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
-        claims = XmlBook(archive, "100001", "cn-claims")
-        for item in filing.claims:
-            claim = ET.SubElement(claims.body, "claim", id=f"cl{item.number:03}", num=str(item.number))
-            claims.inline(ET.SubElement(claim, "claim-text"), item.paragraph)
-        claims.write()
-
-        description = XmlBook(archive, "100002", "description")
-        description.inline(ET.SubElement(description.body, "invention-title"), filing.title)
-        for block in filing.description:
-            if isinstance(block, Heading):
-                attrs = description.number("heading", "h")
-                ET.SubElement(description.body, "heading", id=attrs["id"], level="2").text = block.text
-            elif isinstance(block, Table):
-                description.table(block)
-            else:
-                description.inline(description.paragraph(), block)
-        description.write()
-
-        if filing.figures:
-            drawings = XmlBook(archive, "100003", "cn-drawings")
-            for figure in filing.figures:
-                drawings.figure(figure)
-            drawings.write()
-
-        abstract = XmlBook(archive, "100004", "cn-abstract")
-        for paragraph in filing.abstract:
-            abstract.inline(abstract.paragraph(), paragraph)
-        abstract.write()
+        if isinstance(filing, DesignFiling):
+            _design_books(filing, archive)
+        else:
+            _technical_books(filing, archive)
     return output.getvalue()

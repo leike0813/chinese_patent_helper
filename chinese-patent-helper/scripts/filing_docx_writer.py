@@ -1,4 +1,4 @@
-"""Render an approved filing model into the official five-book DOCX template."""
+"""Render approved application content into an editable DOCX."""
 
 from copy import deepcopy
 from io import BytesIO
@@ -6,8 +6,8 @@ from pathlib import Path
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 
 from filing_ir import (
-    Break, Equation, Filing, Fraction, Heading, InvalidDocument, Paragraph,
-    Script, Table, UnsupportedDocument,
+    DESIGN_BRIEF, DESIGN_TITLE, DESIGN_VIEWS, Break, DesignFiling, Equation, Filing,
+    Fraction, Heading, InvalidDocument, Paragraph, Script, Table, UnsupportedDocument,
 )
 
 
@@ -78,15 +78,15 @@ def _sections(etree, body, rels, members):
             blocks = []
     sections = {}
     for blocks, sectPr in groups:
-        name = _section_name(etree, sectPr, targets, members)
+        name, header = _section_header(etree, sectPr, targets, members)
         if name in sections:
             raise InvalidDocument(f"模板出现重复分节 {name}")
         pPr, rPr = _base_style(blocks)
-        sections[name] = {"sectPr": sectPr, "pPr": pPr, "rPr": rPr}
+        sections[name] = {"sectPr": sectPr, "pPr": pPr, "rPr": rPr, "header": header}
     return sections
 
 
-def _section_name(etree, sectPr, targets, members):
+def _section_header(etree, sectPr, targets, members):
     reference = next(
         (node for node in sectPr.findall(q(W, "headerReference")) if node.get(q(W, "type")) == "default"),
         None,
@@ -101,7 +101,7 @@ def _section_name(etree, sectPr, targets, members):
     if data is None:
         raise InvalidDocument(f"模板页眉缺失 {path}")
     header = etree.fromstring(data)
-    return "".join(node.text or "" for node in header.iter(q(W, "t"))).strip()
+    return "".join(node.text or "" for node in header.iter(q(W, "t"))).strip(), path
 
 
 def _base_style(blocks):
@@ -368,24 +368,13 @@ def _figure_elements(etree, section, figures, rels, types, media):
     return elements
 
 
-def render_docx(filing: Filing) -> bytes:
-    """Build the five-book DOCX package for the filing model."""
-    etree = _lxml()
-    infos, members = _template()
-    document = etree.fromstring(members["word/document.xml"])
-    rels = etree.fromstring(members["word/_rels/document.xml.rels"])
-    types = etree.fromstring(members["[Content_Types].xml"])
-    body = document.find(q(W, "body"))
-    if body is None:
-        raise InvalidDocument("模板缺少正文")
-    sections = _sections(etree, body, rels, members)
+def _technical_books(etree, sections, filing, rels, types, media):
     for name in BOOKS:
         if name not in sections:
             raise InvalidDocument(f"模板缺少{name}分节")
     if filing.figures and FIGURE_BOOK not in sections:
         raise InvalidDocument("模板缺少说明书附图分节")
 
-    media = {}
     books = {
         "说明书摘要": [
             _paragraph(etree, sections["说明书摘要"], paragraph.parts, indent=NO_INDENT, align="both")
@@ -406,18 +395,58 @@ def render_docx(filing: Filing) -> bytes:
         books[FIGURE_BOOK] = _figure_elements(
             etree, sections[FIGURE_BOOK], filing.figures, rels, types, media
         )
+    return books
+
+
+def _design_books(etree, sections, filing, rels, types, media, members):
+    for source, name in (("说明书附图", DESIGN_VIEWS), ("说明书摘要", DESIGN_BRIEF)):
+        section = sections[source]
+        sections[name] = section
+        path = section["header"]
+        header = etree.fromstring(members[path])
+        runs = list(header.iter(q(W, "t")))
+        runs[0].text = name
+        for run in runs[1:]:
+            run.text = ""
+        members[path] = etree.tostring(header, xml_declaration=True, encoding="UTF-8", standalone=True)
+    pictures = _figure_elements(etree, sections[DESIGN_VIEWS], filing.views, rels, types, media)
+    for picture in pictures[2::2]:
+        picture.find(q(W, "pPr")).insert(0, etree.Element(q(W, "pageBreakBefore")))
+    brief = sections[DESIGN_BRIEF]
+    return {
+        DESIGN_VIEWS: pictures,
+        DESIGN_BRIEF: [
+            _paragraph(etree, brief, (f"{DESIGN_TITLE}：{filing.title}",), indent=NO_INDENT),
+            *(_paragraph(etree, brief, paragraph.parts, indent=NO_INDENT) for paragraph in filing.brief),
+        ],
+    }
+
+
+def render_docx(filing: Filing | DesignFiling) -> bytes:
+    etree = _lxml()
+    infos, members = _template()
+    document = etree.fromstring(members["word/document.xml"])
+    rels = etree.fromstring(members["word/_rels/document.xml.rels"])
+    types = etree.fromstring(members["[Content_Types].xml"])
+    body = document.find(q(W, "body"))
+    if body is None:
+        raise InvalidDocument("模板缺少正文")
+    sections = _sections(etree, body, rels, members)
+    media = {}
+    if isinstance(filing, DesignFiling):
+        books = _design_books(etree, sections, filing, rels, types, media, members)
+    else:
+        books = _technical_books(etree, sections, filing, rels, types, media)
 
     for child in list(body):
         body.remove(child)
-    order = list(BOOKS) + ([FIGURE_BOOK] if filing.figures else [])
-    for position, name in enumerate(order):
-        elements = books[name]
+    for position, (name, elements) in enumerate(books.items()):
         if not elements:
             raise InvalidDocument(f"{name} 没有内容")
         for element in elements:
             body.append(element)
         sectPr = sections[name]["sectPr"]
-        if position == len(order) - 1:
+        if position == len(books) - 1:
             body.append(sectPr)
         else:
             last = elements[-1]

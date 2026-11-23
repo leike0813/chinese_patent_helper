@@ -20,18 +20,22 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "chinese-patent-helper/scripts/docx_to_cnipa_zip.py"
 BUILD_SCRIPT = SCRIPT.with_name("build_filing.py")
 SAMPLES = ROOT / "references/验证样稿"
+NEW_SAMPLES = SAMPLES / "两类申请"
 NO_FIGURE = SAMPLES / "synthetic-no-figure.docx"
 WITH_FIGURE = SAMPLES / "synthetic-with-figure.docx"
 HAVE_IMAGES = all(importlib.util.find_spec(name) is not None for name in ("PIL", "matplotlib"))
+HAVE_PILLOW = importlib.util.find_spec("PIL") is not None
 HAVE_MARKDOWN = importlib.util.find_spec("markdown_it") is not None
 HAVE_DOCX_WRITER = importlib.util.find_spec("lxml") is not None
+HAVE_DESIGN = HAVE_MARKDOWN and HAVE_DOCX_WRITER and HAVE_PILLOW
 DOCUMENT_XML = "word/document.xml"
 
 
-def run_cli(source, output, *, env=None, no_site=False):
+def run_cli(source, output, *, env=None, no_site=False, patent_type=None):
     interpreter = [sys.executable, "-S"] if no_site else [sys.executable]
+    category = ["--patent-type", patent_type] if patent_type else []
     return subprocess.run(
-        [*interpreter, str(SCRIPT), str(source), str(output)],
+        [*interpreter, str(SCRIPT), str(source), str(output), *category],
         cwd=output.parent if output.parent.is_dir() else output.parent.parent,
         capture_output=True,
         text=True,
@@ -244,6 +248,81 @@ class ConversionTest(unittest.TestCase):
             [sys.executable, str(BUILD_SCRIPT), str(source), *map(str, args)],
             cwd=self.workdir, capture_output=True, text=True, timeout=60,
         )
+
+    @unittest.skipUnless(HAVE_MARKDOWN and HAVE_DOCX_WRITER and HAVE_PILLOW, "实用新型工作稿需要读写及图像依赖")
+    def test_utility_model_requires_ordered_drawings(self):
+        sample = NEW_SAMPLES / "实用新型-可调节夹持支架"
+        source = sample / "审定稿.md"
+        docx = self.workdir / "utility.docx"
+        result = self.run_build(source, "--patent-type", "utility-model", "--docx", docx, "--zip", self.output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with ZipFile(self.output) as archive:
+            self.assertEqual({name.split("/")[0] for name in archive.namelist()}, {"100001", "100002", "100003", "100004"})
+            self.assertIn("实用新型内容", [text(h) for h in book(archive, "100002").findall(".//heading")])
+            drawings = book(archive, "100003").findall(".//figure")
+            self.assertEqual([node.get("figure-labels") for node in drawings], ["图1", "图2"])
+        zipped_again = self.workdir / "utility-again.zip"
+        result = run_cli(docx, zipped_again, patent_type="utility-model")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = self.workdir / "missing-drawings.zip"
+        result = self.run_build(NO_FIGURE, "--patent-type", "utility-model", "--zip", target)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("说明书附图", result.stderr)
+        self.assertFalse(target.exists())
+        broken = self.rewrite(docx, lambda xml: xml.replace(">图2</", ">图3</"))
+        target = self.workdir / "misnumbered.zip"
+        result = run_cli(broken, target, patent_type="utility-model")
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(target.exists())
+
+    @unittest.skipUnless(HAVE_DESIGN, "外观设计工作稿需要读写及图像依赖")
+    def test_design_preserves_views_and_brief_across_inputs(self):
+        sample = NEW_SAMPLES / "外观设计-03-相似书签"
+        source = sample / "审定稿.md"
+        docx = self.workdir / "design.docx"
+        from_docx = self.workdir / "design-again.zip"
+        result = self.run_build(source, "--patent-type", "design", "--docx", docx, "--zip", self.output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = run_cli(docx, from_docx, patent_type="design")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        from PIL import Image
+
+        with ZipFile(self.output) as generated, ZipFile(from_docx) as round_trip:
+            self.assertIsNone(generated.testzip())
+            self.assertEqual({name.split("/")[0] for name in generated.namelist()}, {"130001", "130002"})
+            for member in generated.namelist():
+                self.assertEqual(generated.read(member), round_trip.read(member))
+            drawings = book(generated, "130001")
+            self.assertEqual(drawings.tag, "authorization")
+            views = drawings.findall("image")
+            self.assertEqual([view.findtext("logical-name") for view in views], ["设计1主视图", "设计2主视图"])
+            self.assertEqual([view.findtext("fengpi-flag") for view in views], ["1", "0"])
+            for view in views:
+                with Image.open(BytesIO(generated.read(f"130001/{view.findtext('physical-name')}"))) as raster:
+                    self.assertEqual(raster.format, "JPEG")
+                    raster.load()
+            brief = text(book(generated, "130002"))
+            self.assertIn("用于标记书页位置", brief)
+            self.assertIn("最能表明设计要点的图片或照片：设计1主视图", brief)
+            self.assertIn("基本设计：设计1", brief)
+
+    @unittest.skipUnless(HAVE_DESIGN, "外观设计工作稿需要读写及图像依赖")
+    def test_design_rejects_unresolved_references(self):
+        sample = NEW_SAMPLES / "外观设计-03-相似书签"
+        shutil.copytree(sample / "images", self.workdir / "images")
+        markdown = (sample / "审定稿.md").read_text(encoding="utf-8")
+        path = self.workdir / "design.md"
+        for old, wrong in (
+            ("照片：设计1主视图", "照片：设计3主视图"),
+            ("基本设计：设计1", "基本设计：设计3"),
+            ("![设计2主视图]", "![设计1主视图]"),
+        ):
+            with self.subTest(field=old):
+                path.write_text(markdown.replace(old, wrong), encoding="utf-8")
+                result = self.run_build(path, "--patent-type", "design", "--zip", self.output)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse(self.output.exists())
 
     @unittest.skipUnless(HAVE_MARKDOWN and HAVE_DOCX_WRITER, "Markdown 和 DOCX 生成需要 markdown-it-py 和 lxml")
     def test_both_inputs_and_docx_round_trip(self):
