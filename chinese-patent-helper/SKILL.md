@@ -135,13 +135,20 @@ description: 准备和核验提交国知局的发明、实用新型、外观设�
 
 ### 4. 生成 DOCX、XML ZIP 并核验分册
 
-1. 对受支持的工作稿运行 `build_filing.py`。脚本从同一份工作稿生成模板 DOCX 和 XML ZIP，保留受支持的普通矩形表格、水平分式及下标、嵌入式 PNG 或 JPEG。使用 Python 3.12。Markdown 读入需要 `markdown-it-py`，DOCX 写出需要 `lxml`，位图需要 Pillow，XML 公式渲染还需要 Matplotlib。从 Skill 包根目录运行下列命令，将输入和输出替换为当前工作稿及未占用的路径。
+1. 对审定稿运行 `build_filing.py`。使用 Python 3.12。Markdown 读入需要 `markdown-it-py`，DOCX 写出需要 `lxml`，位图需要 Pillow。整表图和分式图需要 Pillow 和 Matplotlib，表图还需覆盖表中文字的系统字体。从 Skill 包根目录运行下列命令，将输入和输出替换为当前工作稿及未占用的路径。
 
    ```bash
    python scripts/build_filing.py "/path/to/审定稿.md" --patent-type utility-model --docx "/path/to/申请文件.docx" --zip "/path/to/申请文件.zip"
    ```
 
    `--patent-type` 按已确认类别选 `invention`、`utility-model` 或 `design`。用审定 DOCX 重转时只指定 `--zip`，也可用快捷命令 `python scripts/docx_to_cnipa_zip.py INPUT.docx OUTPUT.zip --patent-type design`。只生成 DOCX 时指定 `--docx`。退出码 `0` 表示完成，`1` 表示输入或写入错误，`3` 表示对象超出覆盖范围或缺少依赖。按诊断决定修复输入、生成单一产物或使用官方编辑器。
+
+   **技术稿的表格和公式**
+
+   - 按分册、段落、表行列和顺序清点对象，记录前后文字、标点、编号及单位。排版修订保留审定原文。Markdown 行内公式用 `\(...\)`，说明书独立公式用 `math` 围栏，Word 使用原生 OMML。变量斜体，单位、函数和说明性下标正体。普通数字、字母及区间保留文字，不凭字形推断含义。对照[公式写法与表图核验](references/官方XML转换与草稿导入.md)处理。
+   - 两条命令自动调用 `filing_markdown.py` 或 `filing_docx_reader.py` 读稿，经 `filing_ir.py` 校验后由 `filing_docx_writer.py` 写可编辑稿、`filing_xml_writer.py` 写 XML。线性公式保留为文字和样式。含水平分式时按原位置生成行内或独立公式图。表内含分式时，XML 写出器调用 `filing_table_image.py` 整表排版。各模块随命令运行，无需单独执行。
+   - 普通矩形表保留原生行列，核对列宽、首行缩进、数值与单位的折行及分页。如预览出现错位或数学样式丢失，在任一 ZIP 命令追加 `--table-image 2` 仅指定第 2 张表另行转图，可重复指定。按说明书中表格出现顺序从 1 计数，记录稿件版本和选项。Word 仍保留可编辑表格。缺字、溢出、合并单元格或超范围公式按诊断定位并转官方编辑器处理。
+   - 以相同选项将生成的 DOCX 重转至新 ZIP。对照源稿和两包的段落、公式结构、表内数据、表后正文、资源引用与图片尺寸。逐项记录本地检查、官方分册、草稿重开和整包 PDF 结果，重点检查空行、`null`、基线、错图、裁切和异常分页。缺少官方结果时列为待核验，可由用户按段号反馈。
 2. 需要官方转换时，在具备兼容 Word 或 WPS 的 Windows 环境中，使用国家知识产权局 Word 转 XML 编辑器对应模板、标记和转换入口。当前环境无法转换时交付可用工作稿、填报资料、记录和转换操作。接续时核对返回的 ZIP 对应当前稿件。 [XML 转换与草稿导入](references/官方XML转换与草稿导入.md)
 3. 重新打开或检查 DOCX，核对分册页眉、正文和对象。发明清点 `100001`、`100002`、`100004` 及适用的 `100003`，实用新型四册齐备。外观设计清点 `130001` 和 `130002`，核对图样顺序、完整视图名称、代表图和简要说明。记录 ZIP 的来源和工作稿版本，检查 XML 可读及包内图片可解码，读取 XML 时禁用外部实体解析。
 4. 从官方预览组件或经授权的网页版草稿取得分册显示后，对照审定稿核验正文、权项引用、表格数据、图号、附图标记、公式和特殊字符。公式转成图片时，逐项检查原式和预览中的符号、上下标、分子分母和显示完整性。

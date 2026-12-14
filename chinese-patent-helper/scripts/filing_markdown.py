@@ -8,12 +8,24 @@ from urllib.parse import unquote, urlsplit
 from filing_ir import (
     DESIGN_BRIEF, DESIGN_VIEWS, EMU_PER_MM, FIGURE_LABEL, HEADINGS, INVALID_XML_CHAR, MAX_FIGURE_EMU,
     Break, Claim, DesignFiling, Equation, Figure, Filing, Fraction, Heading, InvalidDocument, Paragraph, Script,
-    Subscript, Table, UnsupportedDocument, valid_math_text,
+    Indexed, MathRun, Table, UnsupportedDocument, valid_math_text,
 )
 
 
 SECTIONS = {"权利要求书", "说明书", "说明书摘要", "说明书附图"}
 SCRIPT_TAGS = {"<sub>": "sub", "<sup>": "sup"}
+MATH_STYLE = re.compile(r"\\math(rm|bf)")
+
+
+def inline_math(state, silent):
+    if not state.src.startswith(r"\(", state.pos):
+        return False
+    end = state.src.find(r"\)", state.pos + 2, state.posMax)
+    if not silent:
+        token = state.push("filing_math", "", 0)
+        token.content = state.src[state.pos + 2:end] if end >= 0 else ""
+    state.pos = end + 2 if end >= 0 else state.posMax
+    return True
 
 
 def inline_markup(node, location):
@@ -22,6 +34,10 @@ def inline_markup(node, location):
     for child in node.children:
         if child.type == "text":
             parts.append(Script(child.content, script) if script else child.content)
+        elif child.type == "filing_math" and script is None:
+            if not child.content:
+                raise InvalidDocument(f"{location} 行内公式为空或未闭合")
+            parts.append(Equation(read_math(child.content, location), False))
         elif child.type in {"softbreak", "hardbreak"} and script is None:
             parts.append(" " if child.type == "softbreak" else Break())
         elif child.type == "html_inline" and script is None and child.content in SCRIPT_TAGS:
@@ -55,7 +71,7 @@ def read_math(source, location):
 
     def group(depth):
         if not take("{"):
-            raise UnsupportedDocument(f"{location} 分式或下标参数需要花括号")
+            raise UnsupportedDocument(f"{location} 公式参数需要花括号")
         result = expression(depth + 1)
         if not take("}"):
             raise InvalidDocument(f"{location} 公式花括号未闭合")
@@ -69,6 +85,13 @@ def read_math(source, location):
         while cursor < len(source) and source[cursor] != "}":
             if take(r"\frac"):
                 atom = (Fraction(group(depth), group(depth)),)
+            elif match := MATH_STYLE.match(source, cursor):
+                style = "b" if match[1] == "bf" else "p"
+                cursor = match.end()
+                value = group(depth)
+                if len(value) != 1 or not isinstance(value[0], str):
+                    raise UnsupportedDocument(f"{location} 正体和粗体参数需为普通数学字符")
+                atom = (MathRun(value[0], style),)
             elif source[cursor] == "{":
                 atom = group(depth)
             else:
@@ -77,8 +100,10 @@ def read_math(source, location):
                     raise UnsupportedDocument(f"{location} 不支持的公式记法 {source[cursor:cursor + 12]!r}")
                 atom = (value,)
                 cursor += 1
-            if take("_"):
-                atom = (Subscript(atom, group(depth)),)
+            if cursor < len(source) and source[cursor] in "_^":
+                position = "sub" if source[cursor] == "_" else "sup"
+                cursor += 1
+                atom = (Indexed(atom, group(depth), position),)
             for item in atom:
                 if isinstance(item, str) and parts and isinstance(parts[-1], str):
                     parts[-1] += item
@@ -108,9 +133,11 @@ def read_table(node, lines, location):
                 cells.pop()
             if len(cells) != width:
                 raise UnsupportedDocument(f"{row_loc} 列数与表头不一致")
-            rows.append(tuple(
-                (Paragraph(inline_markup(cell.children[0], row_loc), row_loc),) for cell in row.children
-            ))
+            result = []
+            for column, cell in enumerate(row.children, 1):
+                loc = f"{row_loc} 第 {column} 列"
+                result.append((Paragraph(inline_markup(cell.children[0], loc), loc),))
+            rows.append(tuple(result))
     return Table(tuple(rows), (1,) * width, location)
 
 
@@ -203,6 +230,8 @@ def read_markdown(path, patent_type="invention"):
     lines = source.split("\n")
     env = {}
     parser = MarkdownIt("commonmark", {"html": True}).enable("table")
+    if patent_type != "design":
+        parser.inline.ruler.before("escape", "filing_math", inline_math)
     blocks = SyntaxTreeNode(parser.parse(source, env)).children
     if env.get("references"):
         reference = next(iter(env["references"].values()))
@@ -214,6 +243,8 @@ def read_markdown(path, patent_type="invention"):
         return read_design(blocks, directory)
     title_loc = f"申请名称 第 {blocks[0].map[0] + 1} 行"
     title = Paragraph(inline_markup(blocks[0].children[0], title_loc), title_loc)
+    if any(isinstance(part, Equation) for part in title.parts):
+        raise UnsupportedDocument(f"{title_loc} 标题不支持公式")
     books = {}
     section = None
     for node in blocks[1:]:

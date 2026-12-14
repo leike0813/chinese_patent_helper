@@ -7,7 +7,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 
 from filing_ir import (
     DESIGN_BRIEF, DESIGN_TITLE, DESIGN_VIEWS, Break, DesignFiling, Equation, Filing,
-    Fraction, Heading, InvalidDocument, Paragraph, Script, Table, UnsupportedDocument,
+    Fraction, Heading, InvalidDocument, MathRun, Paragraph, Script, Table, UnsupportedDocument,
 )
 
 
@@ -177,11 +177,15 @@ def _run(etree, base, text=None, *, bold=False, vert=None):
 
 
 def _math_items(etree, expression):
-    """Build native OMML for one expression, keeping fractions and subscripts."""
+    """Keep mathematical runs and structures editable in Word."""
     items = []
     for item in expression:
-        if isinstance(item, str):
+        if isinstance(item, (str, MathRun)):
             run = etree.Element(q(M, "r"))
+            if isinstance(item, MathRun):
+                style = etree.SubElement(etree.SubElement(run, q(M, "rPr")), q(M, "sty"))
+                style.set(q(M, "val"), item.style)
+                item = item.text
             props = etree.SubElement(run, q(W, "rPr"))
             fonts = etree.SubElement(props, q(W, "rFonts"))
             fonts.set(q(W, "ascii"), "Cambria Math")
@@ -201,8 +205,8 @@ def _math_items(etree, expression):
                 child.extend(_math_items(etree, part))
             items.append(node)
         else:
-            node = etree.Element(q(M, "sSub"))
-            for tag, part in (("e", item.base), ("sub", item.index)):
+            node = etree.Element(q(M, "s" + item.position.title()))
+            for tag, part in (("e", item.base), (item.position, item.index)):
                 child = etree.SubElement(node, q(M, tag))
                 child.extend(_math_items(etree, part))
             items.append(node)
@@ -228,6 +232,9 @@ def _paragraph(etree, section, parts, *, indent=None, align=None, bold=False, pr
         else:
             oMath = etree.Element(q(M, "oMath"))
             oMath.extend(_math_items(etree, part.expression))
+            if part.points is not None:
+                for props in oMath.iter(q(W, "rPr")):
+                    etree.SubElement(props, q(W, "sz")).set(q(W, "val"), str(round(2 * part.points)))
             if part.display:
                 wrapper = etree.Element(q(M, "oMathPara"))
                 wrapper.append(oMath)
@@ -348,6 +355,8 @@ def _description_elements(etree, section, filing, text_width):
         elif isinstance(block, Table):
             elements.append(_table(etree, section, block, text_width))
             elements.append(_paragraph(etree, section, (), indent=NO_INDENT))
+        elif any(isinstance(part, Equation) and part.display for part in block.parts):
+            elements.append(_paragraph(etree, section, block.parts, indent=NO_INDENT, align="center"))
         else:
             elements.append(_paragraph(etree, section, block.parts, indent=BODY_INDENT, align="both"))
     return elements

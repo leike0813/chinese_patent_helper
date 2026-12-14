@@ -11,7 +11,7 @@ from zipfile import BadZipFile, ZipFile
 from filing_ir import (
     DESIGN_BRIEF, DESIGN_TITLE, DESIGN_VIEWS, FIGURE_LABEL, Break, Claim, DesignFiling,
     Equation, Figure, Filing, Fraction, HEADINGS, Heading,
-    InvalidDocument, Paragraph, Script, Subscript, Table, UnsupportedDocument, valid_math_text,
+    Indexed, InvalidDocument, MathRun, Paragraph, Script, Table, UnsupportedDocument, valid_math_text,
 )
 
 
@@ -40,23 +40,50 @@ def plain(parts):
     return None
 
 
+def equation_points(paragraph, index):
+    node = paragraph[index]
+    size = node.find(".//m:r/w:rPr/w:sz", NS)
+    if size is None and node.tag == qname("m:oMath"):
+        for neighbor in (index - 1, index + 1):
+            if 0 <= neighbor < len(paragraph) and paragraph[neighbor].tag == qname("w:r"):
+                size = paragraph[neighbor].find("w:rPr/w:sz", NS)
+                if size is not None:
+                    break
+    if size is None:
+        return None
+    half_points = int(size.get(qname("w:val"), "0"))
+    if not 2 <= half_points <= 1638:
+        raise UnsupportedDocument("公式字号不在 Word 支持范围内")
+    return half_points / 2
+
+
 def read_math(node):
     tag = node.tag.removeprefix(f"{{{NS['m']}}}")
-    if tag in {"oMathPara", "oMath", "num", "den", "e", "sub"}:
+    if tag in {"oMathPara", "oMath", "num", "den", "e", "sub", "sup"}:
         children = list(node)
         if tag == "oMathPara":
             children = [child for child in children if child.tag != qname("m:oMathParaPr")]
             if [child.tag for child in children] != [qname("m:oMath")]:
                 raise UnsupportedDocument("公式段落必须包含一个原生公式")
         result = tuple(part for child in children for part in read_math(child))
-        if any(not isinstance(part, str) or part.strip() for part in result):
+        if any(isinstance(part, (Fraction, Indexed)) or
+               (part.text if isinstance(part, MathRun) else part).strip() for part in result):
             return result
     elif tag == "r":
         children = [child for child in node if child.tag != qname("w:rPr")]
+        style = None
+        if children and children[0].tag == qname("m:rPr"):
+            props = list(children.pop(0))
+            if len(props) == 1 and props[0].tag == qname("m:sty"):
+                style = props[0].get(qname("m:val"))
+                if style not in {"p", "i", "b", "bi"}:
+                    raise UnsupportedDocument("不支持的公式字形")
+            elif props:
+                raise UnsupportedDocument("不支持的公式文字属性")
         if children and all(child.tag == qname("m:t") for child in children):
             value = "".join(child.text or "" for child in children)
             if valid_math_text(value):
-                return (value,)
+                return (MathRun(value, style) if style else value,)
             raise UnsupportedDocument(f"公式包含超出支持范围的符号 {value!r}")
     elif tag == "f":
         children = list(node)
@@ -69,14 +96,15 @@ def read_math(node):
                 raise UnsupportedDocument("公式分式含有未支持的属性")
         if [child.tag for child in children] == [qname("m:num"), qname("m:den")]:
             return (Fraction(*map(read_math, children)),)
-    elif tag == "sSub":
+    elif tag in {"sSub", "sSup"}:
+        position = tag[1:].lower()
         children = list(node)
-        if children and children[0].tag == qname("m:sSubPr"):
+        if children and children[0].tag == qname(f"m:{tag}Pr"):
             properties = children.pop(0)
             if any(child.tag != qname("m:ctrlPr") for child in properties):
-                raise UnsupportedDocument("公式下标含有未支持的属性")
-        if [child.tag for child in children] == [qname("m:e"), qname("m:sub")]:
-            return (Subscript(*map(read_math, children)),)
+                raise UnsupportedDocument("公式上下标含有未支持的属性")
+        if [child.tag for child in children] == [qname("m:e"), qname(f"m:{position}")]:
+            return (Indexed(*map(read_math, children), position),)
     raise UnsupportedDocument(f"公式结构超出支持范围 {tag}")
 
 
@@ -195,7 +223,7 @@ class DocxReader:
 
     def paragraph(self, paragraph, *, maths=False, drawing=False):
         parts = []
-        for node in paragraph:
+        for index, node in enumerate(paragraph):
             if node.tag == qname("w:pPr"):
                 if node.find("w:numPr", NS) is not None:
                     raise UnsupportedDocument(f"{self.location} 使用了 Word 自动编号")
@@ -226,7 +254,8 @@ class DocxReader:
                         raise UnsupportedDocument(f"{self.location} 不支持 {child.tag.rsplit('}', 1)[-1]} 对象")
             elif node.tag in {qname("m:oMath"), qname("m:oMathPara")} and maths:
                 try:
-                    parts.append(Equation(read_math(node), node.tag == qname("m:oMathPara")))
+                    parts.append(Equation(read_math(node), node.tag == qname("m:oMathPara"),
+                                          equation_points(paragraph, index)))
                 except UnsupportedDocument as exc:
                     raise UnsupportedDocument(f"{self.location} {exc}") from exc
             elif node.tag not in {qname("w:bookmarkStart"), qname("w:bookmarkEnd"), qname("w:proofErr")}:
@@ -263,7 +292,7 @@ class DocxReader:
                         continue
                     if node.tag != qname("w:p"):
                         raise UnsupportedDocument(f"{self.location} 表格含有未支持的单元格对象")
-                    paragraphs.append(Paragraph(tuple(self.paragraph(node)), self.location))
+                    paragraphs.append(Paragraph(tuple(self.paragraph(node, maths=True)), self.location))
                 result_row.append(tuple(paragraphs))
             result.append(tuple(result_row))
         self.location = location
@@ -327,7 +356,8 @@ class DocxReader:
             if node.tag != qname("w:p"):
                 raise UnsupportedDocument(f"{self.location} 不是受支持的段落或普通说明书表格")
             parts = self.paragraph(
-                node, maths=name == "说明书" and bool(content), drawing=with_figures,
+                node, maths=name in ("权利要求书", "说明书摘要") or (name == "说明书" and bool(content)),
+                drawing=with_figures,
             )
             text = plain(parts)
             if text is not None and not text.strip():

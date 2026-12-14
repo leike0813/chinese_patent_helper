@@ -2,13 +2,15 @@
 
 from collections import Counter
 from io import BytesIO
+from math import ceil
 from pathlib import Path
+import re
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from filing_ir import (
     DESIGN_REPRESENTATIVE, DESIGN_TITLE, EMU_PER_MM, Break, DesignFiling, Equation,
-    Fraction, Heading, InvalidDocument, Script, Table, UnsupportedDocument, view_name,
+    Fraction, Heading, Indexed, InvalidDocument, MathRun, Script, Table, UnsupportedDocument, view_name,
 )
 
 
@@ -28,13 +30,68 @@ SRGB_PROFILE = Path(__file__).resolve().parent.parent / "assets" / "sRGB-v4.icc"
 def math_tex(expression):
     parts = []
     for node in expression:
-        if isinstance(node, str):
-            parts.append(node)
+        if isinstance(node, (str, MathRun)):
+            text = node if isinstance(node, str) else node.text
+            text = re.sub(r"([A-Za-zΑ-Ωα-ω])\u0302", r"\\hat{\1}", text)
+            text = re.sub(r"√([0-9]+(?:\.[0-9]+)?)(?![\d.])", r"\\sqrt{\1}", text)
+            text = text.replace("%", r"\%").replace(" ", r"\ ")
+            if isinstance(node, MathRun):
+                command = {"p": "mathrm", "b": "mathbf", "i": "mathit", "bi": "mathbfit"}[node.style]
+                text = rf"\{command}{{{text}}}"
+            parts.append(text)
         elif isinstance(node, Fraction):
             parts.append(r"\frac{%s}{%s}" % (math_tex(node.numerator), math_tex(node.denominator)))
         else:
-            parts.append("{%s}_{%s}" % (math_tex(node.base), math_tex(node.index)))
+            mark = "_" if node.position == "sub" else "^"
+            parts.append("{%s}%s{%s}" % (math_tex(node.base), mark, math_tex(node.index)))
     return "".join(parts)
+
+
+def append_text(parent, text):
+    if len(parent):
+        parent[-1].tail = (parent[-1].tail or "") + text
+    else:
+        parent.text = (parent.text or "") + text
+
+
+def linear_math(parent, expression):
+    for node in expression:
+        if isinstance(node, Indexed):
+            linear_math(parent, node.base)
+            linear_math(ET.SubElement(parent, node.position), node.index)
+        elif isinstance(node, MathRun):
+            target = parent
+            for tag in node.style:
+                if tag in ("b", "i"):
+                    target = ET.SubElement(target, tag)
+            append_text(target, node.text)
+        else:
+            for index, run in enumerate(re.split(r"([A-Za-zΑ-Ωα-ωϕϵ\u0302]+)", node)):
+                if run:
+                    append_text(ET.SubElement(parent, "i") if index % 2 else parent, run)
+
+
+def render_math(equation, location, points):
+    try:
+        from matplotlib.font_manager import FontProperties
+        from matplotlib.mathtext import MathTextParser
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise UnsupportedDocument(f"{location} 公式转换需要 Matplotlib 和 Pillow ({exc})") from exc
+    try:
+        parsed = MathTextParser("agg").parse(
+            "$" + math_tex(equation.expression) + "$", dpi=DPI,
+            prop=FontProperties(size=points, math_fontfamily="stix"),
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise UnsupportedDocument(f"{location} 无法渲染原生公式 ({exc})") from exc
+    mask = memoryview(parsed.image)
+    ink = Image.frombytes("L", mask.shape[::-1], mask.tobytes())
+    bounds = ink.getbbox()
+    if not bounds:
+        raise UnsupportedDocument(f"{location} 公式渲染为空")
+    baseline = round(parsed.height - parsed.depth) - bounds[1]
+    return ImageOps.invert(ink.crop(bounds)).convert("RGB"), baseline
 
 
 class XmlBook:
@@ -61,7 +118,8 @@ class XmlBook:
         self.images[filename] = output.getvalue()
         return filename
 
-    def image(self, parent, index, image, millimetres, *, inline):
+    def image(self, parent, image, millimetres, *, inline):
+        index = len(self.images) + 1
         filename = self.jpeg(index, image)
         width, height = (str(max(1, int(value))) for value in millimetres)
         ET.SubElement(
@@ -71,33 +129,31 @@ class XmlBook:
         )
 
     def equation(self, parent, equation, location):
-        try:
-            from matplotlib.font_manager import FontProperties
-            from matplotlib.mathtext import math_to_image
-            from PIL import Image, ImageOps
-        except ImportError as exc:
-            raise UnsupportedDocument(f"{location} 公式转换需要 Matplotlib 和 Pillow ({exc})") from exc
-        output = BytesIO()
-        try:
-            math_to_image(
-                "$" + math_tex(equation.expression) + "$", output,
-                prop=FontProperties(size=12), dpi=DPI, format="png",
-            )
-        except ValueError as exc:
-            raise UnsupportedDocument(f"{location} 无法渲染原生公式 ({exc})") from exc
-        with Image.open(output) as rendered:
-            maths = ET.SubElement(parent, "maths", self.number("maths", "math"))
-            image = ImageOps.expand(rendered.convert("RGB"), border=round(DPI / 25.4), fill="white")
-            size = [pixels / DPI * 25.4 for pixels in image.size]
-            self.image(maths, self.counts["maths"], image, size, inline=False)
+        if not equation.needs_image():
+            linear_math(parent, equation.expression)
+            return
+        inline = not equation.display
+        points = equation.points or (10.5 if inline else 12)
+        ink, baseline = render_math(equation, location, points)
+        from PIL import Image
+
+        # Pad to whole millimetres instead of stretching narrow symbols.
+        margin = 2 if inline else round(DPI / 25.4 * 0.6)
+        size = [ceil((pixels + 2 * margin) * 25.4 / DPI) for pixels in ink.size]
+        if size[0] > 150 or size[1] > 235:
+            raise UnsupportedDocument(f"{location} 公式超出版心")
+        canvas = Image.new("RGB", tuple(round(mm * DPI / 25.4) for mm in size), "white")
+        gap = canvas.height - ink.height
+        top = max(margin, min(gap - margin, round(canvas.height * 0.75) - baseline)) if inline else gap // 2
+        canvas.paste(ink, ((canvas.width - ink.width) // 2, top))
+        if not inline:
+            parent = ET.SubElement(parent, "maths", self.number("maths", "math"))
+        self.image(parent, canvas, size, inline=inline)
 
     def inline(self, element, paragraph):
         for part in paragraph.parts:
             if isinstance(part, str):
-                if len(element):
-                    element[-1].tail = (element[-1].tail or "") + part
-                else:
-                    element.text = (element.text or "") + part
+                append_text(element, part)
             elif isinstance(part, Script):
                 ET.SubElement(element, part.position).text = part.text
             elif isinstance(part, Break):
@@ -108,7 +164,19 @@ class XmlBook:
     def paragraph(self, *, italic="1"):
         return ET.SubElement(self.body, "p", self.number("p", "p"), Italic=italic)
 
-    def table(self, block):
+    def table(self, block, as_image):
+        if as_image or any(
+            isinstance(part, Equation) and part.needs_image()
+            for row in block.rows for cell in row for paragraph in cell for part in paragraph.parts
+        ):
+            try:
+                from filing_table_image import render_table
+                image = render_table(block, render_math, DPI)
+            except ImportError as exc:
+                raise UnsupportedDocument(f"{block.location} 整表转图需要 Pillow 和 Matplotlib ({exc})") from exc
+            size = [round(px * 25.4 / DPI) for px in image.size]
+            self.image(self.paragraph(italic="0"), image, size, inline=False)
+            return
         tables = ET.SubElement(self.paragraph(), "tables", self.number("table", "tabl"))
         tgroup = ET.SubElement(ET.SubElement(tables, "table"), "tgroup", cols=str(len(block.widths)))
         total = sum(block.widths)
@@ -166,9 +234,18 @@ class XmlBook:
     def figure(self, figure):
         white, size, _ = self.raster(figure)
         element = ET.SubElement(self.body, "figure", self.number("figure", "f"), **{"figure-labels": figure.label})
-        self.image(element, self.counts["figure"], white, size, inline=True)
+        self.image(element, white, size, inline=True)
 
     def write(self):
+        if self.root.tag == "cn-application-body":
+            refs = [node.get("file") for node in self.root.iter("img")]
+            if len(refs) != len(self.images) or set(refs) != self.images.keys():
+                raise InvalidDocument(f"{self.code} 图片资源与引用不一致")
+            for data in self.images.values():
+                from PIL import Image
+
+                with Image.open(BytesIO(data)) as image:
+                    image.load()
         self.archive.writestr(f"{self.code}/{self.code}.xml", prolog(self.root.tag) + ET.tostring(self.root, encoding="utf-8"))
         for filename, data in sorted(self.images.items()):
             self.archive.writestr(f"{self.code}/{filename}", data)
@@ -197,7 +274,11 @@ def _design_books(filing, archive):
     brief.write()
 
 
-def _technical_books(filing, archive):
+def _technical_books(filing, archive, table_images):
+    table_count = sum(isinstance(block, Table) for block in filing.description)
+    for number in table_images:
+        if not 1 <= number <= table_count:
+            raise InvalidDocument(f"说明书第 {number} 张表不存在，共 {table_count} 张表")
     claims = XmlBook(archive, "100001", "cn-claims")
     for item in filing.claims:
         claim = ET.SubElement(claims.body, "claim", id=f"cl{item.number:03}", num=str(item.number))
@@ -206,14 +287,17 @@ def _technical_books(filing, archive):
 
     description = XmlBook(archive, "100002", "description")
     description.inline(ET.SubElement(description.body, "invention-title"), filing.title)
+    table_number = 0
     for block in filing.description:
         if isinstance(block, Heading):
             attrs = description.number("heading", "h")
             ET.SubElement(description.body, "heading", id=attrs["id"], level="2").text = block.text
         elif isinstance(block, Table):
-            description.table(block)
+            table_number += 1
+            description.table(block, table_number in table_images)
         else:
-            description.inline(description.paragraph(), block)
+            display = any(isinstance(part, Equation) and part.display for part in block.parts)
+            description.inline(description.paragraph(italic="0" if display else "1"), block)
     description.write()
 
     if filing.figures:
@@ -228,11 +312,11 @@ def _technical_books(filing, archive):
     abstract.write()
 
 
-def render_zip(filing):
+def render_zip(filing, *, table_images=()):
     output = BytesIO()
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
         if isinstance(filing, DesignFiling):
             _design_books(filing, archive)
         else:
-            _technical_books(filing, archive)
+            _technical_books(filing, archive, table_images)
     return output.getvalue()

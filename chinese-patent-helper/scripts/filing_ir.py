@@ -48,22 +48,39 @@ class Fraction:
 
 
 @dataclass(frozen=True)
-class Subscript:
+class Indexed:
     base: "Math"
     index: "Math"
+    position: str
 
 
-type Math = tuple[str | Fraction | Subscript, ...]
+@dataclass(frozen=True)
+class MathRun:
+    text: str
+    style: str  # OMML sty: p, i, b, bi
+
+
+type Math = tuple[str | MathRun | Fraction | Indexed, ...]
 
 
 def valid_math_text(text: str) -> bool:
-    return re.fullmatch(r"[A-Za-z0-9Α-Ωα-ω +−=*/.,():\[\]<>-]+", text) is not None
+    return re.fullmatch(r"[A-Za-z0-9Α-Ωα-ωϕϵℝ𝒩 +−=*/.,():\[\]<>≤≥≠≈±×÷·∞∈∉∥√⌊⌋⌈⌉|…°%\u0302-]+", text) is not None
 
 
 @dataclass(frozen=True)
 class Equation:
     expression: Math
     display: bool
+    points: float | None = None
+
+    def needs_image(self):
+        def spatial(nodes):
+            return any(
+                isinstance(node, Fraction)
+                or isinstance(node, Indexed) and (spatial(node.base) or spatial(node.index))
+                for node in nodes
+            )
+        return spatial(self.expression)
 
 
 @dataclass(frozen=True)

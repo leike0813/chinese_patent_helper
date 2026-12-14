@@ -41,10 +41,17 @@ def write_outputs(outputs):
         raise
 
 
-def build(source, *, docx=None, zip_path=None, docx_only_input=False, patent_type="invention"):
+def add_table_option(parser):
+    parser.add_argument("--table-image", type=int, action="append", default=[], metavar="N",
+                        help="将说明书第 N 张表在 XML 中整表转图，从 1 起，可重复指定")
+
+
+def build(source, *, docx=None, zip_path=None, docx_only_input=False, patent_type="invention", table_images=()):
     targets = [path for path in (docx, zip_path) if path is not None]
     try:
         check_targets(targets)
+        if table_images and (zip_path is None or patent_type == "design"):
+            raise InvalidDocument("--table-image 仅适用于发明或实用新型的 XML ZIP")
         if docx_only_input or source.suffix.lower() == ".docx":
             filing = read_docx(source, patent_type)
         elif source.suffix.lower() == ".md":
@@ -63,7 +70,7 @@ def build(source, *, docx=None, zip_path=None, docx_only_input=False, patent_typ
 
             outputs.append((docx, render_docx(filing)))
         if zip_path is not None:
-            outputs.append((zip_path, render_zip(filing)))
+            outputs.append((zip_path, render_zip(filing, table_images=table_images)))
         write_outputs(outputs)
     except UnsupportedDocument as exc:
         print(f"{source} · {exc}", file=sys.stderr)
@@ -85,12 +92,14 @@ def main():
     parser.add_argument("--patent-type", choices=PATENT_TYPES, default="invention", help="申请类别，默认发明")
     parser.add_argument("--docx", type=Path, help="可编辑 DOCX 输出路径")
     parser.add_argument("--zip", type=Path, help="电子申请 XML ZIP 输出路径")
+    add_table_option(parser)
     args = parser.parse_args()
     if args.docx is None and args.zip is None:
         parser.print_usage(sys.stderr)
         print("至少指定 --docx 或 --zip", file=sys.stderr)
         return 1
-    return build(args.input, docx=args.docx, zip_path=args.zip, patent_type=args.patent_type)
+    return build(args.input, docx=args.docx, zip_path=args.zip, patent_type=args.patent_type,
+                 table_images=args.table_image)
 
 
 if __name__ == "__main__":

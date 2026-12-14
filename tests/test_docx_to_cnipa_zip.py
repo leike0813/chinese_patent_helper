@@ -125,6 +125,16 @@ v=\frac{s_{2}−s_{1}}{Δt}
     return source
 
 
+def math_sample(directory, body):
+    source = directory / "mixed.md"
+    source.write_text(
+        "# 标定装置\n\n## 权利要求书\n\n1. 一种标定装置，记录测量值。\n\n"
+        "## 说明书\n\n" + body + "\n\n## 说明书摘要\n\n本装置用于标定。\n",
+        encoding="utf-8",
+    )
+    return source
+
+
 class ConversionTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="cnipa-test-")
@@ -464,6 +474,184 @@ class ConversionTest(unittest.TestCase):
         self.assertEqual(description.findtext(".//sub"), "1")
         self.assertEqual(description.findtext(".//sup"), "2")
         self.assertEqual(description.find(".//br").tail, "下一行。")
+
+    @unittest.skipUnless(HAVE_MARKDOWN and HAVE_DOCX_WRITER, "需要 Markdown 和 DOCX 支持")
+    def test_editable_math_in_paragraph_and_cell(self):
+        body = r"""$5 和 $6，\(x_{i}\) 与 \(10^{−2}\mathrm{mm}\)。
+
+| 标记 | 值 |
+|---|---|
+| A\|B | \(\mathbf{p}_{\mathrm{ref}}\) |
+| 空 | |
+
+```math
+y=\frac{x}{2}
+```"""
+        docx = self.workdir / "mixed.docx"
+        result = self.run_build(math_sample(self.workdir, body), "--docx", docx)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with ZipFile(docx) as archive:
+            root = ET.fromstring(archive.read(DOCUMENT_XML))
+        paragraph = next(p for p in root.iterfind(".//{*}p") if "$5" in text(p))
+        self.assertEqual(text(paragraph), "$5 和 $6，xi 与 10−2mm。")
+        self.assertEqual(len(paragraph.findall("{*}oMath")), 2)
+        self.assertIsNotNone(paragraph.find(".//{*}sSup"))
+        self.assertIsNotNone(root.find(".//{*}oMathPara/{*}oMath/{*}f"))
+        table = root.find(".//{*}tbl")
+        self.assertIn("A|B", text(table))
+        self.assertEqual([next(iter(n.attrib.values())) for n in table.iterfind(".//{*}sty")], ["b", "p"])
+        self.assertIsNone(root.find(".//{*}drawing"))
+        for invalid in (r"\(\unknown{x}\)", r"\(x"):
+            result = self.run_build(math_sample(self.workdir, body.replace(r"\(\mathbf{p}_{\mathrm{ref}}\)", invalid)),
+                                    "--zip", self.output)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("第 2 列", result.stderr)
+            self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(HAVE_MARKDOWN and HAVE_DOCX_WRITER, "需要 Markdown 和 DOCX 支持")
+    def test_linear_math_round_trip_without_graphics(self):
+        body = r"""\(x_{i}\) 的值为 \(10^{−2}\mathrm{mm}\)，区间 [1,2]，\(\mathbf{p̂}\)。
+
+```math
+z=\mathrm{log}(√2)+⌊α⌋+𝒩
+```"""
+        docx = self.workdir / "mixed.docx"
+        result = self.run_build(math_sample(self.workdir, body), "--docx", docx, "--zip", self.output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        second = self.workdir / "second.zip"
+        result = run_cli(docx, second, no_site=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with ZipFile(self.output) as first, ZipFile(second) as again:
+            root = book(first, "100002")
+            self.assertEqual(ET.tostring(root), ET.tostring(book(again, "100002")))
+            self.assertIsNone(root.find(".//img"))
+            inline, display = root.findall("description/p")
+            self.assertEqual("".join(inline.itertext()), "xi 的值为 10−2mm，区间 [1,2]，p̂。")
+            self.assertEqual(inline.findtext("sub/i"), "i")
+            self.assertEqual(inline.find("sup").tail, "mm，区间 [1,2]，")
+            self.assertEqual(inline.findtext("b"), "p̂")
+            self.assertEqual(text(display), "z=log(√2)+⌊α⌋+𝒩")
+            self.assertEqual([n.text for n in display.findall("i")], ["z", "α"])
+
+    @unittest.skipUnless(HAVE_MARKDOWN and HAVE_IMAGES, "需要 Markdown 和图像支持")
+    def test_inline_and_display_fraction_sizes(self):
+        from PIL import Image
+
+        body = r"""前\(\frac{x}{y}\)后\(a\)。
+
+```math
+\frac{x}{y}
+```"""
+        result = self.run_build(math_sample(self.workdir, body), "--zip", self.output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with ZipFile(self.output) as archive:
+            root = book(archive, "100002")
+            inline = root.find("description/p/img")
+            display = root.find("description/p/maths/img")
+            self.assertEqual((inline.get("inline"), inline.tail, display.get("inline")), ("yes", "后", "no"))
+            self.assertLess(int(inline.get("he")), int(display.get("he")))
+            self.assertNotEqual(inline.get("file"), display.get("file"))
+            for node in (inline, display):
+                with Image.open(BytesIO(archive.read("100002/" + node.get("file")))) as image:
+                    self.assertEqual(image.info["dpi"], (300, 300))
+                    for px, attr in zip(image.size, ("wi", "he")):
+                        self.assertAlmostEqual(px * 25.4 / 300, int(node.get(attr)), delta=0.05)
+
+    @unittest.skipUnless(HAVE_MARKDOWN and HAVE_DOCX_WRITER and HAVE_IMAGES, "需要完整转换依赖")
+    def test_inline_fraction_follows_word_text_size(self):
+        source = math_sample(self.workdir, r"邻字\(\frac{x}{y}\)后。")
+        docx = self.workdir / "mixed.docx"
+        result = self.run_build(source, "--docx", docx)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        heights = []
+        for half_points in (18, 28):
+            def resize(xml):
+                root = ET.fromstring(xml)
+                w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+                run = next(n for n in root.iter(w + "r") if text(n) == "邻字")
+                props = run.find(w + "rPr")
+                size = props.find(w + "sz")
+                if size is None:
+                    size = ET.SubElement(props, w + "sz")
+                size.set(w + "val", str(half_points))
+                return ET.tostring(root, encoding="unicode")
+
+            target = self.workdir / f"{half_points}.zip"
+            result = run_cli(self.rewrite(docx, resize), target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with ZipFile(target) as archive:
+                heights.append(int(book(archive, "100002").find("description/p/img").get("he")))
+        self.assertLess(*heights)
+
+    @unittest.skipUnless(HAVE_MARKDOWN and HAVE_DOCX_WRITER and HAVE_IMAGES, "需要完整转换依赖")
+    def test_selected_and_automatic_table_images(self):
+        from PIL import Image
+
+        body = r"""| Symbol | Value |
+|---|---|
+| \(x_{i}\) | |
+
+前\(\frac{x}{y}\)后。
+
+| Length | Unit |
+|---|---|
+| 12.30 | m<sup>2</sup> |
+
+```math
+v=\frac{x}{t}
+```
+
+| Ratio | Value |
+|---|---|
+| A\|B | \(\frac{a}{b}\) |
+
+末段。"""
+        docx = self.workdir / "mixed.docx"
+        result = self.run_build(math_sample(self.workdir, body), "--docx", docx, "--zip", self.output,
+                                "--table-image", "2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with ZipFile(docx) as archive:
+            root = ET.fromstring(archive.read(DOCUMENT_XML))
+            self.assertEqual(len(root.findall(".//{*}tbl")), 3)
+            self.assertIsNotNone(root.find(".//{*}tc/{*}p/{*}oMath/{*}f"))
+        again = self.workdir / "again.zip"
+        result = subprocess.run([sys.executable, str(SCRIPT), docx, again, "--table-image", "2"],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with ZipFile(self.output) as first, ZipFile(again) as second:
+            self.assertEqual({key: first.read(key) for key in first.namelist()},
+                             {key: second.read(key) for key in second.namelist()})
+            root = book(first, "100002")
+            native, inline, selected, display, automatic, last = root.findall("description/p")
+            self.assertEqual(native.findtext(".//entry/sub/i"), "i")
+            self.assertEqual(len(native.findall(".//entry")), 4)
+            self.assertEqual(inline.find("img").get("inline"), "yes")
+            self.assertIsNotNone(display.find("maths/img"))
+            self.assertEqual(text(last), "末段。")
+            refs = [node.get("file") for node in root.iter("img")]
+            self.assertEqual(len(set(refs)), 4)
+            self.assertEqual({"100002/" + ref for ref in refs},
+                             {key for key in first.namelist() if key.endswith(".jpg")})
+            for table in (selected, automatic):
+                node = table.find("img")
+                self.assertEqual(node.get("inline"), "no")
+                with Image.open(BytesIO(first.read("100002/" + node.get("file")))) as image:
+                    self.assertLessEqual(int(node.get("wi")), 150)
+                    self.assertLessEqual(int(node.get("he")), 235)
+                    self.assertEqual(image.info["dpi"], (300, 300))
+                    self.assertLess(image.convert("L").getextrema()[0], 128)
+
+    @unittest.skipUnless(HAVE_MARKDOWN and HAVE_DOCX_WRITER and HAVE_IMAGES, "需要完整转换依赖")
+    def test_table_image_failure_before_output(self):
+        docx = self.workdir / "mixed.docx"
+        for number, value in (("2", "ok"), ("1", "3" * 250), ("1", "\u0378")):
+            with self.subTest(number=number, value=value):
+                source = math_sample(self.workdir, f"|A|B|\n|---|---|\n|x|{value}|")
+                result = self.run_build(source, "--docx", docx, "--zip", self.output, "--table-image", number)
+                self.assertEqual(result.returncode, 1 if number == "2" else 3, result.stderr)
+                self.assertIn("说明书", result.stderr)
+                self.assertFalse(self.output.exists())
+                self.assertFalse(docx.exists())
 
     def test_claim_character_styles(self):
         w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
